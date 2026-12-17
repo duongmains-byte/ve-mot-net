@@ -1,0 +1,3329 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <script src="https://www.youtube.com/game_api/v1"></script>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+  <title>Vẽ Một Nét - Đi Hết Các Ô</title>
+  <style>
+    * {
+      box-sizing: border-box;
+      -webkit-tap-highlight-color: transparent;
+    }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background-color: #06161b;
+      font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+      touch-action: none;
+      user-select: none;
+      -webkit-user-select: none;
+      -webkit-touch-callout: none;
+      overscroll-behavior: none;
+    }
+    canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+      touch-action: none;
+      user-select: none;
+      -webkit-user-select: none;
+      -webkit-touch-callout: none;
+      overscroll-behavior: none;
+    }
+    #safeProbe {
+      position: fixed;
+      top: 0;
+      left: 0;
+      width: 0;
+      height: 0;
+      padding-top: env(safe-area-inset-top, 0px);
+      padding-right: env(safe-area-inset-right, 0px);
+      padding-bottom: env(safe-area-inset-bottom, 0px);
+      padding-left: env(safe-area-inset-left, 0px);
+      visibility: hidden;
+      pointer-events: none;
+    }
+  </style>
+</head>
+<body>
+  <div id="safeProbe" aria-hidden="true"></div>
+  <canvas id="gameCanvas"></canvas>
+
+  <script>
+    (function () {
+      'use strict';
+
+      // =========================================================================
+      // 1. YOUTUBE PLAYABLES SDK & STORAGE LAYER
+      // =========================================================================
+      const IN_YT = typeof ytgame !== 'undefined' && Boolean(ytgame.IN_PLAYABLES_ENV);
+      const LOCAL_STORAGE_KEY = 'one_stroke_yt_save_v1';
+      const MAX_SAVE_BYTES = 3 * 1024 * 1024;
+      const FONT_FAMILY = "system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif";
+      const TOTAL_LEVELS = 30;
+
+      let isDataLoaded = false;
+      let canCloudSave = false;
+      let firstFrameSent = false;
+      let gameReadySent = false;
+      let isPaused = false;
+      let ytAudioEnabled = true;
+      let userSoundEnabled = true;
+
+      let loadAttempts = 0;
+      let loadInProgress = false;
+      let loadRetryTimer = 0;
+
+      let highScore = 0;
+      let unlockedLevel = 1;
+      let levelBestScores = new Array(TOTAL_LEVELS).fill(0);
+
+      function getCurrentTotalScore() {
+        let sum = 0;
+        for (let i = 0; i < TOTAL_LEVELS; i++) {
+          sum += Math.max(0, Math.floor(levelBestScores[i] || 0));
+        }
+        return Math.floor(sum);
+      }
+
+      function mergeSaveData(rawStr) {
+        if (!rawStr || typeof rawStr !== 'string' || rawStr.trim() === '') {
+          return;
+        }
+        let parsed = null;
+        try {
+          parsed = JSON.parse(rawStr);
+        } catch (err) {
+          parsed = null;
+        }
+        if (!parsed || typeof parsed !== 'object') {
+          return;
+        }
+        if (Array.isArray(parsed.levelBestScores)) {
+          for (let i = 0; i < TOTAL_LEVELS; i++) {
+            const v = Math.floor(Number(parsed.levelBestScores[i]) || 0);
+            levelBestScores[i] = Math.max(levelBestScores[i], Math.max(0, v));
+          }
+        }
+        if (typeof parsed.unlockedLevel !== 'undefined') {
+          const ul = Math.floor(Number(parsed.unlockedLevel) || 1);
+          unlockedLevel = Math.max(unlockedLevel, Math.min(TOTAL_LEVELS, Math.max(1, ul)));
+        }
+        if (typeof parsed.soundEnabled === 'boolean') {
+          userSoundEnabled = parsed.soundEnabled;
+        }
+        const savedHigh = Math.max(0, Math.floor(Number(parsed.highScore) || 0));
+        const total = getCurrentTotalScore();
+        highScore = Math.max(highScore, savedHigh, total);
+      }
+
+      function buildSaveJson() {
+        const total = getCurrentTotalScore();
+        highScore = Math.max(0, Math.floor(Math.max(highScore, total)));
+        const payload = {
+          highScore: highScore,
+          unlockedLevel: Math.min(TOTAL_LEVELS, Math.max(1, Math.floor(unlockedLevel))),
+          levelBestScores: levelBestScores.map(function (s) {
+            return Math.max(0, Math.floor(s || 0));
+          }),
+          soundEnabled: Boolean(userSoundEnabled)
+        };
+        return JSON.stringify(payload);
+      }
+
+      function getByteLength(str) {
+        if (typeof TextEncoder !== 'undefined') {
+          return new TextEncoder().encode(str).length;
+        }
+        return str.length * 3;
+      }
+
+      function saveProgress() {
+        if (!isDataLoaded || !canCloudSave) {
+          return;
+        }
+        const jsonStr = buildSaveJson();
+        if (getByteLength(jsonStr) >= MAX_SAVE_BYTES) {
+          return;
+        }
+        if (IN_YT) {
+          try {
+            const res = ytgame.game.saveData(jsonStr);
+            if (res && typeof res.catch === 'function') {
+              res.catch(function () {});
+            }
+          } catch (err) {
+            // Safe ignore
+          }
+        } else {
+          try {
+            window.localStorage.setItem(LOCAL_STORAGE_KEY, jsonStr);
+          } catch (err) {
+            // Safe ignore
+          }
+        }
+      }
+
+      function sendScoreValue(scoreInt) {
+        const val = Math.max(0, Math.floor(scoreInt));
+        if (IN_YT && ytgame.engagement && typeof ytgame.engagement.sendScore === 'function') {
+          try {
+            const res = ytgame.engagement.sendScore({ value: val });
+            if (res && typeof res.catch === 'function') {
+              res.catch(function () {});
+            }
+          } catch (err) {
+            // Safe ignore
+          }
+        }
+      }
+
+      function attemptYtLoadData() {
+        if (!IN_YT || loadInProgress) {
+          return;
+        }
+        loadInProgress = true;
+        loadAttempts++;
+        try {
+          ytgame.game.loadData().then(function (dataStr) {
+            loadInProgress = false;
+            mergeSaveData(dataStr);
+            isDataLoaded = true;
+            canCloudSave = true;
+            syncAudioState();
+          }).catch(function () {
+            loadInProgress = false;
+            if (loadAttempts < 3) {
+              loadRetryTimer = 0.25;
+            } else {
+              isDataLoaded = true;
+              canCloudSave = false;
+            }
+          });
+        } catch (err) {
+          loadInProgress = false;
+          if (loadAttempts < 3) {
+            loadRetryTimer = 0.25;
+          } else {
+            isDataLoaded = true;
+            canCloudSave = false;
+          }
+        }
+      }
+
+      function startLoadData() {
+        if (IN_YT) {
+          attemptYtLoadData();
+        } else {
+          try {
+            const raw = window.localStorage.getItem(LOCAL_STORAGE_KEY);
+            if (raw) {
+              mergeSaveData(raw);
+            }
+          } catch (err) {
+            // Safe ignore
+          }
+          isDataLoaded = true;
+          canCloudSave = true;
+        }
+      }
+
+      // =========================================================================
+      // 2. WEB AUDIO API SYNTHESIZER
+      // =========================================================================
+      let audioCtx = null;
+      let audioUnlocked = false;
+      const PENTATONIC = [261.63, 293.66, 329.63, 392.00, 440.00, 523.25, 587.33, 659.25, 783.99, 880.00, 1046.50];
+
+      function canPlayAudio() {
+        return Boolean(audioCtx && !isPaused && ytAudioEnabled && userSoundEnabled);
+      }
+
+      function syncAudioState() {
+        if (!audioCtx) {
+          return;
+        }
+        if (isPaused || !ytAudioEnabled || !userSoundEnabled) {
+          if (audioCtx.state === 'running') {
+            audioCtx.suspend().catch(function () {});
+          }
+        } else {
+          if (audioCtx.state === 'suspended') {
+            audioCtx.resume().catch(function () {});
+          }
+        }
+      }
+
+      function unlockAudio() {
+        if (isPaused) {
+          return;
+        }
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (!AudioCtx) {
+          return;
+        }
+        if (!audioCtx) {
+          try {
+            audioCtx = new AudioCtx();
+          } catch (err) {
+            return;
+          }
+        }
+        if (ytAudioEnabled && userSoundEnabled && audioCtx.state === 'suspended') {
+          audioCtx.resume().catch(function () {});
+        }
+        if (!audioUnlocked && audioCtx) {
+          audioUnlocked = true;
+          try {
+            const buf = audioCtx.createBuffer(1, 1, 22050);
+            const src = audioCtx.createBufferSource();
+            src.buffer = buf;
+            src.connect(audioCtx.destination);
+            src.start(0);
+          } catch (err) {
+            // Safe ignore
+          }
+        }
+      }
+
+      function playTone(freq, duration, type, volume, delayOffset, slideToFreq) {
+        if (!canPlayAudio()) {
+          return;
+        }
+        if (audioCtx.state === 'suspended') {
+          audioCtx.resume().catch(function () {});
+        }
+        try {
+          const now = audioCtx.currentTime + (delayOffset || 0);
+          const osc = audioCtx.createOscillator();
+          const gain = audioCtx.createGain();
+          osc.type = type || 'sine';
+          osc.frequency.setValueAtTime(freq, now);
+          if (slideToFreq) {
+            osc.frequency.exponentialRampToValueAtTime(Math.max(40, slideToFreq), now + duration);
+          }
+          const vol = volume || 0.11;
+          gain.gain.setValueAtTime(0.0001, now);
+          gain.gain.linearRampToValueAtTime(vol, now + 0.012);
+          gain.gain.exponentialRampToValueAtTime(0.0001, now + duration);
+          osc.connect(gain);
+          gain.connect(audioCtx.destination);
+          osc.start(now);
+          osc.stop(now + duration + 0.02);
+        } catch (err) {
+          // Safe ignore
+        }
+      }
+
+      function playStepSound(stepIndex, totalWalkable) {
+        const ratio = Math.min(1, Math.max(0, (stepIndex - 1) / Math.max(1, totalWalkable - 1)));
+        const idx = Math.min(PENTATONIC.length - 1, Math.floor(ratio * (PENTATONIC.length - 1)));
+        const freq = PENTATONIC[idx];
+        playTone(freq, 0.13, 'triangle', 0.11, 0);
+        playTone(freq * 2, 0.08, 'sine', 0.04, 0);
+      }
+
+      function playUndoSound() {
+        playTone(340, 0.09, 'sine', 0.08, 0, 230);
+      }
+
+      function playBlockedSound() {
+        playTone(130, 0.1, 'triangle', 0.06, 0, 95);
+      }
+
+      function playHintSound() {
+        playTone(587.33, 0.14, 'sine', 0.1, 0);
+        playTone(880.00, 0.2, 'sine', 0.1, 0.08);
+      }
+
+      function playRestartSound() {
+        playTone(392.00, 0.09, 'triangle', 0.08, 0);
+        playTone(293.66, 0.12, 'triangle', 0.08, 0.06);
+      }
+
+      function playButtonSound() {
+        playTone(520, 0.06, 'sine', 0.07, 0, 620);
+      }
+
+      function playWinSound() {
+        const notes = [523.25, 659.25, 783.99, 1046.50];
+        for (let i = 0; i < notes.length; i++) {
+          playTone(notes[i], 0.22, 'triangle', 0.12, i * 0.075);
+        }
+      }
+
+      function playGrandWinSound() {
+        const notes = [523.25, 659.25, 783.99, 1046.50, 783.99, 1046.50, 1318.51, 1567.98];
+        for (let i = 0; i < notes.length; i++) {
+          playTone(notes[i], 0.28, i % 2 === 0 ? 'triangle' : 'sine', 0.13, i * 0.08);
+        }
+      }
+
+      // =========================================================================
+      // 3. CHAPTER PALETTES & 30-LEVEL DETERMINISTIC SOLVABLE GENERATOR
+      // =========================================================================
+      const CHAPTERS = [
+        {
+          id: 1,
+          name: 'Chương 1: Xanh Ngọc',
+          bgTop: '#061a20',
+          bgBottom: '#0c2e36',
+          bgGlow: 'rgba(20, 241, 217, 0.15)',
+          boardBg: 'rgba(8, 30, 36, 0.90)',
+          boardBorder: 'rgba(20, 241, 217, 0.36)',
+          tileBg: '#0f3943',
+          tileVisited: '#144d58',
+          wallBg: '#06171d',
+          wallAccent: '#133842',
+          accent: '#14f1d9',
+          accent2: '#00c896',
+          glow: 'rgba(20, 241, 217, 0.55)',
+          textAccent: '#7df9ea'
+        },
+        {
+          id: 2,
+          name: 'Chương 2: Tím Huyền Ảo',
+          bgTop: '#100921',
+          bgBottom: '#1e113e',
+          bgGlow: 'rgba(192, 132, 252, 0.15)',
+          boardBg: 'rgba(20, 11, 44, 0.90)',
+          boardBorder: 'rgba(192, 132, 252, 0.38)',
+          tileBg: '#271754',
+          tileVisited: '#372172',
+          wallBg: '#100824',
+          wallAccent: '#26174a',
+          accent: '#c084fc',
+          accent2: '#8b5cf6',
+          glow: 'rgba(192, 132, 252, 0.55)',
+          textAccent: '#e2c2ff'
+        },
+        {
+          id: 3,
+          name: 'Chương 3: Cam Hoàng Hôn',
+          bgTop: '#1e0c08',
+          bgBottom: '#35160e',
+          bgGlow: 'rgba(251, 146, 60, 0.15)',
+          boardBg: 'rgba(38, 15, 10, 0.90)',
+          boardBorder: 'rgba(251, 146, 60, 0.40)',
+          tileBg: '#461e14',
+          tileVisited: '#5f281b',
+          wallBg: '#1b0b07',
+          wallAccent: '#3d1b13',
+          accent: '#fb923c',
+          accent2: '#f43f5e',
+          glow: 'rgba(251, 146, 60, 0.55)',
+          textAccent: '#fed7aa'
+        },
+        {
+          id: 4,
+          name: 'Chương 4: Hồng Neon',
+          bgTop: '#1a0618',
+          bgBottom: '#310b2d',
+          bgGlow: 'rgba(244, 114, 182, 0.15)',
+          boardBg: 'rgba(34, 8, 31, 0.90)',
+          boardBorder: 'rgba(244, 114, 182, 0.40)',
+          tileBg: '#42123d',
+          tileVisited: '#581951',
+          wallBg: '#190617',
+          wallAccent: '#391035',
+          accent: '#f472b6',
+          accent2: '#ec4899',
+          glow: 'rgba(244, 114, 182, 0.58)',
+          textAccent: '#fbcfe8'
+        },
+        {
+          id: 5,
+          name: 'Chương 5: Vàng Kim',
+          bgTop: '#171105',
+          bgBottom: '#2d2108',
+          bgGlow: 'rgba(253, 224, 71, 0.15)',
+          boardBg: 'rgba(34, 24, 6, 0.90)',
+          boardBorder: 'rgba(253, 224, 71, 0.42)',
+          tileBg: '#41300d',
+          tileVisited: '#594212',
+          wallBg: '#161005',
+          wallAccent: '#36270b',
+          accent: '#fde047',
+          accent2: '#eab308',
+          glow: 'rgba(253, 224, 71, 0.58)',
+          textAccent: '#fef08a'
+        }
+      ];
+
+      function getChapterForLevel(levelId) {
+        const idx = Math.min(4, Math.max(0, Math.floor((levelId - 1) / 6)));
+        return CHAPTERS[idx];
+      }
+
+      const LEVEL_SPECS = [
+        // Màn 1-5: 3x3 đến 4x4
+        { id: 1, rows: 3, cols: 3, targetWalk: 7 },
+        { id: 2, rows: 3, cols: 4, targetWalk: 10 },
+        { id: 3, rows: 4, cols: 4, targetWalk: 13 },
+        { id: 4, rows: 4, cols: 4, targetWalk: 12 },
+        { id: 5, rows: 4, cols: 4, targetWalk: 11 },
+        // Màn 6-15: 4x5 đến 5x5 có chướng ngại vật
+        { id: 6, rows: 4, cols: 5, targetWalk: 16 },
+        { id: 7, rows: 4, cols: 5, targetWalk: 15 },
+        { id: 8, rows: 4, cols: 5, targetWalk: 14 },
+        { id: 9, rows: 5, cols: 5, targetWalk: 20 },
+        { id: 10, rows: 5, cols: 5, targetWalk: 19 },
+        { id: 11, rows: 5, cols: 5, targetWalk: 18 },
+        { id: 12, rows: 5, cols: 5, targetWalk: 17 },
+        { id: 13, rows: 5, cols: 5, targetWalk: 17 },
+        { id: 14, rows: 5, cols: 5, targetWalk: 16 },
+        { id: 15, rows: 5, cols: 5, targetWalk: 18 },
+        // Màn 16-30: 5x6 đến 6x7 nhiều ngã rẽ
+        { id: 16, rows: 5, cols: 6, targetWalk: 24 },
+        { id: 17, rows: 5, cols: 6, targetWalk: 23 },
+        { id: 18, rows: 5, cols: 6, targetWalk: 22 },
+        { id: 19, rows: 5, cols: 6, targetWalk: 21 },
+        { id: 20, rows: 5, cols: 6, targetWalk: 20 },
+        { id: 21, rows: 6, cols: 6, targetWalk: 28 },
+        { id: 22, rows: 6, cols: 6, targetWalk: 26 },
+        { id: 23, rows: 6, cols: 6, targetWalk: 25 },
+        { id: 24, rows: 6, cols: 6, targetWalk: 24 },
+        { id: 25, rows: 6, cols: 7, targetWalk: 33 },
+        { id: 26, rows: 6, cols: 7, targetWalk: 31 },
+        { id: 27, rows: 6, cols: 7, targetWalk: 30 },
+        { id: 28, rows: 6, cols: 7, targetWalk: 29 },
+        { id: 29, rows: 6, cols: 7, targetWalk: 28 },
+        { id: 30, rows: 6, cols: 7, targetWalk: 32 }
+      ];
+
+      function createRng(seed) {
+        let a = seed >>> 0;
+        return function () {
+          a |= 0;
+          a = (a + 0x6D2B79F5) | 0;
+          let t = Math.imul(a ^ (a >>> 15), 1 | a);
+          t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+          return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+        };
+      }
+
+      const DR = [-1, 1, 0, 0];
+      const DC = [0, 0, -1, 1];
+      const MAX_CELLS = 42;
+      const bfsQueue = new Int32Array(MAX_CELLS);
+      const bfsStamp = new Int32Array(MAX_CELLS);
+      let currentBfsId = 1;
+
+      function solveHamiltonian(flatGrid, rows, cols, startR, startC, walkableCount, rng, maxNodes, preVisitedPath) {
+        const total = rows * cols;
+        const visited = new Uint8Array(total);
+        const path = [];
+        let nodes = 0;
+
+        if (preVisitedPath && preVisitedPath.length > 0) {
+          for (let i = 0; i < preVisitedPath.length; i++) {
+            const idx = preVisitedPath[i].r * cols + preVisitedPath[i].c;
+            if (flatGrid[idx] !== 1 || visited[idx]) {
+              return null;
+            }
+            visited[idx] = 1;
+            path.push(idx);
+          }
+        } else {
+          const sIdx = startR * cols + startC;
+          if (flatGrid[sIdx] !== 1) {
+            return null;
+          }
+          visited[sIdx] = 1;
+          path.push(sIdx);
+        }
+
+        function unvisitedDeg(idx) {
+          const r = Math.floor(idx / cols);
+          const c = idx % cols;
+          let d = 0;
+          if (r > 0 && flatGrid[idx - cols] === 1 && !visited[idx - cols]) d++;
+          if (r + 1 < rows && flatGrid[idx + cols] === 1 && !visited[idx + cols]) d++;
+          if (c > 0 && flatGrid[idx - 1] === 1 && !visited[idx - 1]) d++;
+          if (c + 1 < cols && flatGrid[idx + 1] === 1 && !visited[idx + 1]) d++;
+          return d;
+        }
+
+        function checkPrune(currIdx, rem) {
+          const cr = Math.floor(currIdx / cols);
+          const cc = currIdx % cols;
+          let forcedEnds = 0;
+          let firstUnvisited = -1;
+
+          for (let i = 0; i < total; i++) {
+            if (flatGrid[i] !== 1 || visited[i]) {
+              continue;
+            }
+            if (firstUnvisited === -1) {
+              firstUnvisited = i;
+            }
+            const ur = Math.floor(i / cols);
+            const uc = i % cols;
+            const adjToCurr = (Math.abs(ur - cr) + Math.abs(uc - cc)) === 1;
+            const deg = unvisitedDeg(i);
+
+            if (!adjToCurr) {
+              if (deg === 0) {
+                return false;
+              }
+              if (deg === 1) {
+                forcedEnds++;
+                if (forcedEnds > 1) {
+                  return false;
+                }
+              }
+            } else {
+              if (deg === 0) {
+                return false;
+              }
+            }
+          }
+
+          if (firstUnvisited === -1) {
+            return false;
+          }
+
+          currentBfsId++;
+          if (currentBfsId > 1000000000) {
+            bfsStamp.fill(0);
+            currentBfsId = 1;
+          }
+          let head = 0;
+          let tail = 0;
+          bfsQueue[tail++] = firstUnvisited;
+          bfsStamp[firstUnvisited] = currentBfsId;
+
+          while (head < tail) {
+            const u = bfsQueue[head++];
+            const r = Math.floor(u / cols);
+            const c = u % cols;
+
+            if (r > 0) {
+              const v = u - cols;
+              if (flatGrid[v] === 1 && !visited[v] && bfsStamp[v] !== currentBfsId) {
+                bfsStamp[v] = currentBfsId;
+                bfsQueue[tail++] = v;
+              }
+            }
+            if (r + 1 < rows) {
+              const v = u + cols;
+              if (flatGrid[v] === 1 && !visited[v] && bfsStamp[v] !== currentBfsId) {
+                bfsStamp[v] = currentBfsId;
+                bfsQueue[tail++] = v;
+              }
+            }
+            if (c > 0) {
+              const v = u - 1;
+              if (flatGrid[v] === 1 && !visited[v] && bfsStamp[v] !== currentBfsId) {
+                bfsStamp[v] = currentBfsId;
+                bfsQueue[tail++] = v;
+              }
+            }
+            if (c + 1 < cols) {
+              const v = u + 1;
+              if (flatGrid[v] === 1 && !visited[v] && bfsStamp[v] !== currentBfsId) {
+                bfsStamp[v] = currentBfsId;
+                bfsQueue[tail++] = v;
+              }
+            }
+          }
+
+          return tail === rem;
+        }
+
+        function dfs(currIdx, depth) {
+          if (depth === walkableCount) {
+            return true;
+          }
+          nodes++;
+          if (nodes > maxNodes) {
+            return false;
+          }
+          const rem = walkableCount - depth;
+          if (rem > 1 && !checkPrune(currIdx, rem)) {
+            return false;
+          }
+
+          const cr = Math.floor(currIdx / cols);
+          const cc = currIdx % cols;
+          const candidates = [];
+
+          for (let dir = 0; dir < 4; dir++) {
+            const nr = cr + DR[dir];
+            const nc = cc + DC[dir];
+            if (nr >= 0 && nr < rows && nc >= 0 && nc < cols) {
+              const nIdx = nr * cols + nc;
+              if (flatGrid[nIdx] === 1 && !visited[nIdx]) {
+                candidates.push({
+                  idx: nIdx,
+                  deg: unvisitedDeg(nIdx),
+                  tie: rng ? rng() : dir
+                });
+              }
+            }
+          }
+
+          candidates.sort(function (a, b) {
+            if (a.deg !== b.deg) {
+              return a.deg - b.deg;
+            }
+            return a.tie - b.tie;
+          });
+
+          for (let i = 0; i < candidates.length; i++) {
+            const nextIdx = candidates[i].idx;
+            visited[nextIdx] = 1;
+            path.push(nextIdx);
+            if (dfs(nextIdx, depth + 1)) {
+              return true;
+            }
+            path.pop();
+            visited[nextIdx] = 0;
+            if (nodes > maxNodes) {
+              return false;
+            }
+          }
+          return false;
+        }
+
+        const ok = dfs(path[path.length - 1], path.length);
+        if (!ok) {
+          return null;
+        }
+        return path.map(function (idx) {
+          return { r: Math.floor(idx / cols), c: idx % cols };
+        });
+      }
+
+      function checkBoardStructure(flatGrid, rows, cols, expectedWalk, maxDeg1) {
+        let row0 = false;
+        let rowLast = false;
+        let col0 = false;
+        let colLast = false;
+        let black = 0;
+        let white = 0;
+        const deg1Cells = [];
+        let firstWalk = -1;
+        let walkCount = 0;
+
+        for (let r = 0; r < rows; r++) {
+          for (let c = 0; c < cols; c++) {
+            const idx = r * cols + c;
+            if (flatGrid[idx] !== 1) {
+              continue;
+            }
+            walkCount++;
+            if (firstWalk === -1) {
+              firstWalk = idx;
+            }
+            if (r === 0) row0 = true;
+            if (r === rows - 1) rowLast = true;
+            if (c === 0) col0 = true;
+            if (c === cols - 1) colLast = true;
+
+            if (((r + c) & 1) === 0) black++;
+            else white++;
+
+            let deg = 0;
+            if (r > 0 && flatGrid[idx - cols] === 1) deg++;
+            if (r + 1 < rows && flatGrid[idx + cols] === 1) deg++;
+            if (c > 0 && flatGrid[idx - 1] === 1) deg++;
+            if (c + 1 < cols && flatGrid[idx + 1] === 1) deg++;
+
+            if (deg === 0) {
+              return null;
+            }
+            if (deg === 1) {
+              deg1Cells.push(idx);
+              if (deg1Cells.length > maxDeg1) {
+                return null;
+              }
+            }
+          }
+        }
+
+        if (walkCount !== expectedWalk) {
+          return null;
+        }
+        if (!row0 || !rowLast || !col0 || !colLast) {
+          return null;
+        }
+        if (Math.abs(black - white) > 1) {
+          return null;
+        }
+
+        // Bipartite parity compatibility with degree-1 endpoints
+        const cellColor = function (idx) {
+          return ((Math.floor(idx / cols) + (idx % cols)) & 1);
+        };
+        if (deg1Cells.length === 2) {
+          const c0 = cellColor(deg1Cells[0]);
+          const c1 = cellColor(deg1Cells[1]);
+          if (black === white && c0 === c1) return null;
+          if (black > white && (c0 !== 0 || c1 !== 0)) return null;
+          if (white > black && (c0 !== 1 || c1 !== 1)) return null;
+        } else if (deg1Cells.length === 1) {
+          const c0 = cellColor(deg1Cells[0]);
+          if (black > white && c0 !== 0) return null;
+          if (white > black && c0 !== 1) return null;
+        }
+
+        currentBfsId++;
+        if (currentBfsId > 1000000000) {
+          bfsStamp.fill(0);
+          currentBfsId = 1;
+        }
+        let head = 0;
+        let tail = 0;
+        bfsQueue[tail++] = firstWalk;
+        bfsStamp[firstWalk] = currentBfsId;
+
+        while (head < tail) {
+          const u = bfsQueue[head++];
+          const r = Math.floor(u / cols);
+          const c = u % cols;
+          if (r > 0) {
+            const v = u - cols;
+            if (flatGrid[v] === 1 && bfsStamp[v] !== currentBfsId) {
+              bfsStamp[v] = currentBfsId;
+              bfsQueue[tail++] = v;
+            }
+          }
+          if (r + 1 < rows) {
+            const v = u + cols;
+            if (flatGrid[v] === 1 && bfsStamp[v] !== currentBfsId) {
+              bfsStamp[v] = currentBfsId;
+              bfsQueue[tail++] = v;
+            }
+          }
+          if (c > 0) {
+            const v = u - 1;
+            if (flatGrid[v] === 1 && bfsStamp[v] !== currentBfsId) {
+              bfsStamp[v] = currentBfsId;
+              bfsQueue[tail++] = v;
+            }
+          }
+          if (c + 1 < cols) {
+            const v = u + 1;
+            if (flatGrid[v] === 1 && bfsStamp[v] !== currentBfsId) {
+              bfsStamp[v] = currentBfsId;
+              bfsQueue[tail++] = v;
+            }
+          }
+        }
+
+        if (tail !== walkCount) {
+          return null;
+        }
+
+        return {
+          black: black,
+          white: white,
+          deg1Cells: deg1Cells
+        };
+      }
+
+      function to2DGrid(flatGrid, rows, cols) {
+        const grid = [];
+        for (let r = 0; r < rows; r++) {
+          const row = [];
+          for (let c = 0; c < cols; c++) {
+            row.push(flatGrid[r * cols + c]);
+          }
+          grid.push(row);
+        }
+        return grid;
+      }
+
+      function verifyLevel(level) {
+        if (!level || !level.grid || !Array.isArray(level.solutionPath)) {
+          return false;
+        }
+        const rows = level.rows;
+        const cols = level.cols;
+        if (level.grid.length !== rows) {
+          return false;
+        }
+        let walkCount = 0;
+        for (let r = 0; r < rows; r++) {
+          if (!Array.isArray(level.grid[r]) || level.grid[r].length !== cols) {
+            return false;
+          }
+          for (let c = 0; c < cols; c++) {
+            if (level.grid[r][c] === 1) {
+              walkCount++;
+            }
+          }
+        }
+        const ratio = walkCount / (rows * cols);
+        if (ratio < 0.60 || ratio > 0.85) {
+          return false;
+        }
+        if (walkCount !== level.walkableCount || level.solutionPath.length !== walkCount) {
+          return false;
+        }
+        const s = level.start;
+        const p0 = level.solutionPath[0];
+        if (!s || !p0 || p0.r !== s.r || p0.c !== s.c) {
+          return false;
+        }
+        const seen = new Set();
+        for (let i = 0; i < level.solutionPath.length; i++) {
+          const cur = level.solutionPath[i];
+          if (cur.r < 0 || cur.r >= rows || cur.c < 0 || cur.c >= cols) {
+            return false;
+          }
+          if (level.grid[cur.r][cur.c] !== 1) {
+            return false;
+          }
+          const key = cur.r * cols + cur.c;
+          if (seen.has(key)) {
+            return false;
+          }
+          seen.add(key);
+          if (i > 0) {
+            const prev = level.solutionPath[i - 1];
+            if (Math.abs(cur.r - prev.r) + Math.abs(cur.c - prev.c) !== 1) {
+              return false;
+            }
+          }
+        }
+        return true;
+      }
+
+      function generateLevel(spec) {
+        const rows = spec.rows;
+        const cols = spec.cols;
+        const total = rows * cols;
+        const targetWalk = spec.targetWalk;
+        const maxDeg1Preferred = spec.id <= 5 ? 1 : 0;
+
+        for (let pass = 0; pass < 2; pass++) {
+          const maxDeg1 = pass === 0 ? maxDeg1Preferred : 2;
+          const attempts = pass === 0 ? 10 : 6;
+
+          for (let attempt = 0; attempt < attempts; attempt++) {
+            const seed = (spec.id * 2654435761 + attempt * 1013904223 + pass * 97531) >>> 0;
+            const rng = createRng(seed);
+            const flatGrid = new Uint8Array(total);
+            flatGrid.fill(1);
+            let walkCount = total;
+
+            let startIdx = Math.floor(rng() * total);
+            let currentSolution = solveHamiltonian(
+              flatGrid,
+              rows,
+              cols,
+              Math.floor(startIdx / cols),
+              startIdx % cols,
+              walkCount,
+              rng,
+              1200,
+              null
+            );
+            if (!currentSolution) {
+              continue;
+            }
+
+            let stuck = false;
+            while (walkCount > targetWalk && !stuck) {
+              const candidates = [];
+              for (let idx = 0; idx < total; idx++) {
+                if (flatGrid[idx] !== 1) {
+                  continue;
+                }
+                const r = Math.floor(idx / cols);
+                const c = idx % cols;
+                let neighborWalls = 0;
+                if (r > 0 && flatGrid[idx - cols] === 0) neighborWalls++;
+                if (r + 1 < rows && flatGrid[idx + cols] === 0) neighborWalls++;
+                if (c > 0 && flatGrid[idx - 1] === 0) neighborWalls++;
+                if (c + 1 < cols && flatGrid[idx + 1] === 0) neighborWalls++;
+
+                const score = neighborWalls * 0.65 + rng() * 1.4;
+                candidates.push({ idx: idx, score: score });
+              }
+              candidates.sort(function (a, b) {
+                return a.score - b.score;
+              });
+
+              let carved = false;
+              for (let i = 0; i < candidates.length; i++) {
+                const cIdx = candidates[i].idx;
+                flatGrid[cIdx] = 0;
+                const info = checkBoardStructure(flatGrid, rows, cols, walkCount - 1, maxDeg1);
+                if (!info) {
+                  flatGrid[cIdx] = 1;
+                  continue;
+                }
+
+                const startOptions = [];
+                const requiredColor = info.black > info.white ? 0 : (info.white > info.black ? 1 : -1);
+
+                if (info.deg1Cells.length === 2) {
+                  for (let k = 0; k < info.deg1Cells.length; k++) {
+                    const dIdx = info.deg1Cells[k];
+                    const colParity = ((Math.floor(dIdx / cols) + (dIdx % cols)) & 1);
+                    if (requiredColor === -1 || colParity === requiredColor) {
+                      startOptions.push(dIdx);
+                    }
+                  }
+                } else {
+                  if (flatGrid[startIdx] === 1) {
+                    const sParity = ((Math.floor(startIdx / cols) + (startIdx % cols)) & 1);
+                    if (requiredColor === -1 || sParity === requiredColor) {
+                      startOptions.push(startIdx);
+                    }
+                  }
+                  for (let k = 0; k < info.deg1Cells.length; k++) {
+                    const dIdx = info.deg1Cells[k];
+                    const dParity = ((Math.floor(dIdx / cols) + (dIdx % cols)) & 1);
+                    if ((requiredColor === -1 || dParity === requiredColor) && startOptions.indexOf(dIdx) === -1) {
+                      startOptions.push(dIdx);
+                    }
+                  }
+                  for (let tries = 0; tries < 6 && startOptions.length < 4; tries++) {
+                    const rIdx = Math.floor(rng() * total);
+                    if (flatGrid[rIdx] === 1 && startOptions.indexOf(rIdx) === -1) {
+                      const rParity = ((Math.floor(rIdx / cols) + (rIdx % cols)) & 1);
+                      if (requiredColor === -1 || rParity === requiredColor) {
+                        startOptions.push(rIdx);
+                      }
+                    }
+                  }
+                }
+
+                let solved = null;
+                let chosenStart = startIdx;
+                for (let s = 0; s < startOptions.length; s++) {
+                  const candStart = startOptions[s];
+                  const res = solveHamiltonian(
+                    flatGrid,
+                    rows,
+                    cols,
+                    Math.floor(candStart / cols),
+                    candStart % cols,
+                    walkCount - 1,
+                    rng,
+                    1200,
+                    null
+                  );
+                  if (res) {
+                    solved = res;
+                    chosenStart = candStart;
+                    break;
+                  }
+                }
+
+                if (solved) {
+                  startIdx = chosenStart;
+                  currentSolution = solved;
+                  walkCount--;
+                  carved = true;
+                  break;
+                } else {
+                  flatGrid[cIdx] = 1;
+                }
+              }
+
+              if (!carved) {
+                stuck = true;
+              }
+            }
+
+            if (walkCount === targetWalk && currentSolution) {
+              const levelObj = {
+                id: spec.id,
+                chapter: getChapterForLevel(spec.id),
+                rows: rows,
+                cols: cols,
+                walkableCount: targetWalk,
+                grid: to2DGrid(flatGrid, rows, cols),
+                start: { r: Math.floor(startIdx / cols), c: startIdx % cols },
+                solutionPath: currentSolution
+              };
+              if (verifyLevel(levelObj)) {
+                return levelObj;
+              }
+            }
+          }
+        }
+
+        // Guaranteed deterministic Warnsdorff slice fallback
+        const fbRng = createRng((spec.id * 999983 + 17) >>> 0);
+        const fullGrid = new Uint8Array(total);
+        fullGrid.fill(1);
+        let fullPath = solveHamiltonian(fullGrid, rows, cols, 0, 0, total, fbRng, 4000, null);
+        if (!fullPath) {
+          fullPath = [];
+          for (let r = 0; r < rows; r++) {
+            for (let c = 0; c < cols; c++) {
+              const cc = r % 2 === 0 ? c : cols - 1 - c;
+              fullPath.push({ r: r, c: cc });
+            }
+          }
+        }
+        const sliced = fullPath.slice(0, targetWalk);
+        const fbFlat = new Uint8Array(total);
+        for (let i = 0; i < sliced.length; i++) {
+          fbFlat[sliced[i].r * cols + sliced[i].c] = 1;
+        }
+        const fbLevel = {
+          id: spec.id,
+          chapter: getChapterForLevel(spec.id),
+          rows: rows,
+          cols: cols,
+          walkableCount: targetWalk,
+          grid: to2DGrid(fbFlat, rows, cols),
+          start: { r: sliced[0].r, c: sliced[0].c },
+          solutionPath: sliced
+        };
+        verifyLevel(fbLevel);
+        return fbLevel;
+      }
+
+      const levels = [];
+      function initLevels() {
+        for (let i = 0; i < LEVEL_SPECS.length; i++) {
+          const lvl = generateLevel(LEVEL_SPECS[i]);
+          if (!verifyLevel(lvl)) {
+            throw new Error('Level verification failed at level ' + LEVEL_SPECS[i].id);
+          }
+          levels.push(lvl);
+        }
+      }
+
+      // =========================================================================
+      // 4. GAME STATE & GAMEPLAY LOGIC
+      // =========================================================================
+      const canvas = document.getElementById('gameCanvas');
+      const ctx = canvas.getContext('2d', { alpha: false });
+      const safeProbe = document.getElementById('safeProbe');
+
+      let viewW = 800;
+      let viewH = 600;
+      let dpr = 1;
+      const safeInsets = { top: 0, right: 0, bottom: 0, left: 0 };
+
+      let screenState = 'LOADING'; // 'LOADING' | 'MENU' | 'LEVEL_SELECT' | 'PLAYING' | 'ENDING'
+      let currentLevelId = 1;
+      let currentLevel = null;
+
+      let playerPath = [];
+      let undoCount = 0;
+      let hintUsedCount = 0;
+      let hintPath = null;
+      let hintPulseTime = 0;
+      let levelElapsed = 0;
+
+      let levelWon = false;
+      let winPopupTimer = 0;
+      let winModalAlpha = 0;
+      let lastWinScore = 0;
+      let isNewRecordWin = false;
+
+      let animTime = 0;
+      let tileRipples = [];
+      let tileBounces = {};
+      let confetti = [];
+      let bokeh = [];
+      let endingFireworkTimer = 0;
+      const toast = { text: '', timer: 0, maxTimer: 2.2 };
+
+      let activePointerId = null;
+      let isDragging = false;
+      let lastDragPos = { x: 0, y: 0 };
+      let hoverBtnId = null;
+      let focusedBtnId = null;
+      let focusMode = 'pointer'; // 'pointer' | 'keyboard'
+      let hudFocusActive = false;
+      let uiButtons = [];
+      let boardLayout = { x: 0, y: 0, w: 0, h: 0, tileSize: 40, gap: 6, pad: 12 };
+
+      function showToast(text, duration) {
+        toast.text = text;
+        toast.maxTimer = duration || 2.0;
+        toast.timer = toast.maxTimer;
+      }
+
+      function initBokeh() {
+        bokeh = [];
+        for (let i = 0; i < 20; i++) {
+          bokeh.push({
+            x: Math.random(),
+            y: Math.random(),
+            r: 14 + Math.random() * 44,
+            vx: (Math.random() - 0.5) * 0.015,
+            vy: -0.008 - Math.random() * 0.018,
+            alpha: 0.03 + Math.random() * 0.06
+          });
+        }
+      }
+
+      function spawnConfettiBurst(cx, cy, count, palette) {
+        const colors = palette || ['#14f1d9', '#fde047', '#f472b6', '#c084fc', '#fb923c', '#ffffff'];
+        for (let i = 0; i < count; i++) {
+          const angle = Math.random() * Math.PI * 2;
+          const speed = 110 + Math.random() * 340;
+          confetti.push({
+            x: cx,
+            y: cy,
+            vx: Math.cos(angle) * speed,
+            vy: Math.sin(angle) * speed - 120,
+            w: 6 + Math.random() * 7,
+            h: 4 + Math.random() * 5,
+            rot: Math.random() * Math.PI * 2,
+            vRot: (Math.random() - 0.5) * 12,
+            color: colors[Math.floor(Math.random() * colors.length)],
+            life: 0,
+            maxLife: 1.4 + Math.random() * 1.1
+          });
+        }
+        if (confetti.length > 260) {
+          confetti.splice(0, confetti.length - 260);
+        }
+      }
+
+      function triggerTileEffect(r, c, color) {
+        tileRipples.push({
+          r: r,
+          c: c,
+          age: 0,
+          maxAge: 0.45,
+          color: color
+        });
+        tileBounces[r + ',' + c] = { age: 0, maxAge: 0.24 };
+      }
+
+      function isCellVisited(r, c) {
+        for (let i = 0; i < playerPath.length; i++) {
+          if (playerPath[i].r === r && playerPath[i].c === c) {
+            return i;
+          }
+        }
+        return -1;
+      }
+
+      function isUnvisitedWalkable(r, c) {
+        if (!currentLevel) return false;
+        if (r < 0 || r >= currentLevel.rows || c < 0 || c >= currentLevel.cols) {
+          return false;
+        }
+        if (currentLevel.grid[r][c] !== 1) {
+          return false;
+        }
+        return isCellVisited(r, c) === -1;
+      }
+
+      function startLevel(id) {
+        const safeId = Math.min(TOTAL_LEVELS, Math.max(1, id));
+        currentLevelId = safeId;
+        currentLevel = levels[safeId - 1];
+        playerPath = [{ r: currentLevel.start.r, c: currentLevel.start.c }];
+        undoCount = 0;
+        hintUsedCount = 0;
+        hintPath = null;
+        levelElapsed = 0;
+        levelWon = false;
+        winPopupTimer = 0;
+        winModalAlpha = 0;
+        lastWinScore = 0;
+        isNewRecordWin = false;
+        tileRipples = [];
+        tileBounces = {};
+        activePointerId = null;
+        isDragging = false;
+        hudFocusActive = false;
+        focusedBtnId = null;
+        screenState = 'PLAYING';
+        computeLayout();
+        triggerTileEffect(currentLevel.start.r, currentLevel.start.c, currentLevel.chapter.accent);
+      }
+
+      function handleLevelWin() {
+        if (levelWon) return;
+        levelWon = true;
+        isDragging = false;
+        activePointerId = null;
+        hintPath = null;
+        hudFocusActive = false;
+
+        const base = 100 + currentLevel.id * 30 + currentLevel.walkableCount * 10;
+        const speedBonus = Math.max(0, Math.floor(120 - levelElapsed * 2));
+        const cleanBonus = Math.max(0, 80 - undoCount * 10 - hintUsedCount * 40);
+        const score = Math.max(50, Math.floor(base + speedBonus + cleanBonus));
+        lastWinScore = score;
+
+        const idx = currentLevel.id - 1;
+        if (score > (levelBestScores[idx] || 0)) {
+          levelBestScores[idx] = score;
+        }
+        if (currentLevel.id < TOTAL_LEVELS && unlockedLevel < currentLevel.id + 1) {
+          unlockedLevel = currentLevel.id + 1;
+        }
+
+        const total = getCurrentTotalScore();
+        const prevHigh = highScore;
+        highScore = Math.max(highScore, total);
+        isNewRecordWin = highScore > prevHigh;
+
+        saveProgress();
+        if (highScore > prevHigh) {
+          sendScoreValue(highScore);
+        }
+
+        const cx = boardLayout.x + boardLayout.w * 0.5;
+        const cy = boardLayout.y + boardLayout.h * 0.5;
+        const ch = currentLevel.chapter;
+        spawnConfettiBurst(cx, cy, currentLevel.id === TOTAL_LEVELS ? 110 : 70, [
+          ch.accent, ch.accent2, '#ffffff', '#fde047', '#f472b6'
+        ]);
+
+        if (currentLevel.id === TOTAL_LEVELS) {
+          playGrandWinSound();
+          winPopupTimer = 0.65;
+        } else {
+          playWinSound();
+          winPopupTimer = 0.52;
+        }
+      }
+
+      function advanceToCell(r, c) {
+        if (!currentLevel || levelWon) return false;
+        if (!isUnvisitedWalkable(r, c)) return false;
+
+        const head = playerPath[playerPath.length - 1];
+        if (Math.abs(head.r - r) + Math.abs(head.c - c) !== 1) {
+          return false;
+        }
+
+        playerPath.push({ r: r, c: c });
+        triggerTileEffect(r, c, currentLevel.chapter.accent);
+        playStepSound(playerPath.length, currentLevel.walkableCount);
+
+        if (hintPath && hintPath.length > 1) {
+          if (hintPath[1].r === r && hintPath[1].c === c) {
+            hintPath = hintPath.slice(1);
+            if (hintPath.length <= 1) {
+              hintPath = null;
+            }
+          } else {
+            hintPath = null;
+          }
+        }
+
+        if (playerPath.length === currentLevel.walkableCount) {
+          handleLevelWin();
+        }
+        return true;
+      }
+
+      function undoStep() {
+        if (!currentLevel || levelWon || playerPath.length <= 1) {
+          return false;
+        }
+        playerPath.pop();
+        undoCount++;
+        hintPath = null;
+        const head = playerPath[playerPath.length - 1];
+        triggerTileEffect(head.r, head.c, '#ffffff');
+        playUndoSound();
+        return true;
+      }
+
+      function cutToPathIndex(idx) {
+        if (!currentLevel || levelWon) return false;
+        if (idx < 0 || idx >= playerPath.length - 1) return false;
+        playerPath.length = idx + 1;
+        undoCount++;
+        hintPath = null;
+        const head = playerPath[idx];
+        triggerTileEffect(head.r, head.c, '#ffffff');
+        playUndoSound();
+        return true;
+      }
+
+      function restartLevel() {
+        if (!currentLevel) return;
+        playerPath = [{ r: currentLevel.start.r, c: currentLevel.start.c }];
+        undoCount = 0;
+        hintUsedCount = 0;
+        hintPath = null;
+        levelElapsed = 0;
+        levelWon = false;
+        winPopupTimer = 0;
+        winModalAlpha = 0;
+        tileRipples = [];
+        tileBounces = {};
+        activePointerId = null;
+        isDragging = false;
+        hudFocusActive = false;
+        focusedBtnId = null;
+        triggerTileEffect(currentLevel.start.r, currentLevel.start.c, currentLevel.chapter.accent);
+        playRestartSound();
+      }
+
+      function triggerHint() {
+        if (!currentLevel || levelWon) return;
+        if (playerPath.length >= currentLevel.walkableCount) return;
+
+        const sol = currentLevel.solutionPath;
+        let matchesSol = true;
+        for (let i = 0; i < playerPath.length; i++) {
+          if (playerPath[i].r !== sol[i].r || playerPath[i].c !== sol[i].c) {
+            matchesSol = false;
+            break;
+          }
+        }
+
+        let newHint = null;
+        if (matchesSol) {
+          newHint = sol.slice(playerPath.length - 1, Math.min(sol.length, playerPath.length + 4));
+        } else {
+          const flat = new Uint8Array(currentLevel.rows * currentLevel.cols);
+          for (let r = 0; r < currentLevel.rows; r++) {
+            for (let c = 0; c < currentLevel.cols; c++) {
+              flat[r * currentLevel.cols + c] = currentLevel.grid[r][c];
+            }
+          }
+          const dynamicSol = solveHamiltonian(
+            flat,
+            currentLevel.rows,
+            currentLevel.cols,
+            currentLevel.start.r,
+            currentLevel.start.c,
+            currentLevel.walkableCount,
+            createRng(currentLevel.id * 7919),
+            9000,
+            playerPath
+          );
+
+          if (dynamicSol) {
+            newHint = dynamicSol.slice(playerPath.length - 1, Math.min(dynamicSol.length, playerPath.length + 4));
+          } else {
+            let prefixLen = 1;
+            const maxK = Math.min(playerPath.length, sol.length);
+            for (let i = 1; i < maxK; i++) {
+              if (playerPath[i].r === sol[i].r && playerPath[i].c === sol[i].c) {
+                prefixLen++;
+              } else {
+                break;
+              }
+            }
+            playerPath.length = prefixLen;
+            const head = playerPath[prefixLen - 1];
+            triggerTileEffect(head.r, head.c, currentLevel.chapter.accent);
+            showToast('Đã lùi về ngã rẽ đúng', 2.0);
+            newHint = sol.slice(prefixLen - 1, Math.min(sol.length, prefixLen + 4));
+          }
+        }
+
+        if (newHint && newHint.length > 1) {
+          const alreadyShowingSame =
+            hintPath &&
+            hintPath.length === newHint.length &&
+            hintPath.every(function (p, i) {
+              return p.r === newHint[i].r && p.c === newHint[i].c;
+            });
+          if (!alreadyShowingSame) {
+            hintUsedCount++;
+          }
+          hintPath = newHint;
+          hintPulseTime = 0;
+          playHintSound();
+        }
+      }
+
+      function toggleSound() {
+        userSoundEnabled = !userSoundEnabled;
+        syncAudioState();
+        saveProgress();
+        if (userSoundEnabled) {
+          playButtonSound();
+        }
+        showToast(userSoundEnabled ? 'Âm thanh: Bật' : 'Âm thanh: Tắt', 1.4);
+      }
+
+      function goToMenu() {
+        activePointerId = null;
+        isDragging = false;
+        hudFocusActive = false;
+        screenState = 'MENU';
+        focusedBtnId = 'menu_play';
+      }
+
+      function goToLevelSelect() {
+        activePointerId = null;
+        isDragging = false;
+        hudFocusActive = false;
+        screenState = 'LEVEL_SELECT';
+        focusedBtnId = 'lvl_' + Math.min(TOTAL_LEVELS, Math.max(1, unlockedLevel));
+      }
+
+      // =========================================================================
+      // 5. RESPONSIVE SIZING & LAYOUT
+      // =========================================================================
+      function readSafeInsets() {
+        const cs = window.getComputedStyle(safeProbe);
+        safeInsets.top = parseFloat(cs.paddingTop) || 0;
+        safeInsets.right = parseFloat(cs.paddingRight) || 0;
+        safeInsets.bottom = parseFloat(cs.paddingBottom) || 0;
+        safeInsets.left = parseFloat(cs.paddingLeft) || 0;
+      }
+
+      function resizeCanvas() {
+        readSafeInsets();
+        viewW = Math.max(240, window.innerWidth || document.documentElement.clientWidth || 800);
+        viewH = Math.max(240, window.innerHeight || document.documentElement.clientHeight || 600);
+        dpr = Math.min(3, Math.max(1, window.devicePixelRatio || 1));
+        canvas.width = Math.round(viewW * dpr);
+        canvas.height = Math.round(viewH * dpr);
+        computeLayout();
+      }
+
+      function computeLayout() {
+        if (!currentLevel) return;
+        const left = safeInsets.left + 12;
+        const right = safeInsets.right + 12;
+        const top = safeInsets.top + 10;
+        const bottom = safeInsets.bottom + 12;
+
+        const availW = Math.max(180, viewW - left - right);
+        const availH = Math.max(180, viewH - top - bottom);
+        const compactLandscape = availH < 480 && availW > availH * 1.15;
+
+        let boardAreaX, boardAreaY, boardAreaW, boardAreaH;
+        if (compactLandscape) {
+          const sideW = Math.min(180, Math.max(125, availW * 0.22));
+          boardAreaX = left + sideW + 10;
+          boardAreaY = top;
+          boardAreaW = Math.max(120, availW - sideW * 2 - 20);
+          boardAreaH = availH;
+        } else {
+          const hudH = Math.min(82, Math.max(60, availH * 0.13));
+          const barH = Math.min(72, Math.max(54, availH * 0.12));
+          boardAreaX = left;
+          boardAreaY = top + hudH + 10;
+          boardAreaW = availW;
+          boardAreaH = Math.max(120, availH - hudH - barH - 20);
+        }
+
+        const rows = currentLevel.rows;
+        const cols = currentLevel.cols;
+        const pad = Math.max(8, Math.min(18, Math.min(boardAreaW, boardAreaH) * 0.035));
+        const gap = Math.max(4, Math.min(10, Math.min(boardAreaW, boardAreaH) * 0.018));
+
+        const maxTileW = (boardAreaW - pad * 2 - gap * (cols - 1)) / cols;
+        const maxTileH = (boardAreaH - pad * 2 - gap * (rows - 1)) / rows;
+        const tileSize = Math.max(20, Math.min(88, Math.floor(Math.min(maxTileW, maxTileH))));
+
+        const totalW = cols * tileSize + (cols - 1) * gap + pad * 2;
+        const totalH = rows * tileSize + (rows - 1) * gap + pad * 2;
+
+        boardLayout = {
+          x: Math.round(boardAreaX + (boardAreaW - totalW) * 0.5),
+          y: Math.round(boardAreaY + (boardAreaH - totalH) * 0.5),
+          w: totalW,
+          h: totalH,
+          tileSize: tileSize,
+          gap: gap,
+          pad: pad,
+          compactLandscape: compactLandscape,
+          safeLeft: left,
+          safeTop: top,
+          availW: availW,
+          availH: availH
+        };
+      }
+
+      // =========================================================================
+      // 6. CANVAS 2D DRAWING PRIMITIVES & ICONS
+      // =========================================================================
+      function drawRoundedRectPath(x, y, w, h, r) {
+        const radius = Math.min(r, w * 0.5, h * 0.5);
+        ctx.beginPath();
+        ctx.moveTo(x + radius, y);
+        ctx.lineTo(x + w - radius, y);
+        ctx.arcTo(x + w, y, x + w, y + radius, radius);
+        ctx.lineTo(x + w, y + h - radius);
+        ctx.arcTo(x + w, y + h, x + w - radius, y + h, radius);
+        ctx.lineTo(x + radius, y + h);
+        ctx.arcTo(x, y + h, x, y + h - radius, radius);
+        ctx.lineTo(x, y + radius);
+        ctx.arcTo(x, y, x + radius, y, radius);
+        ctx.closePath();
+      }
+
+      function fillRoundedRect(x, y, w, h, r, fillStyle) {
+        drawRoundedRectPath(x, y, w, h, r);
+        ctx.fillStyle = fillStyle;
+        ctx.fill();
+      }
+
+      function strokeRoundedRect(x, y, w, h, r, strokeStyle, lineWidth) {
+        drawRoundedRectPath(x, y, w, h, r);
+        ctx.strokeStyle = strokeStyle;
+        ctx.lineWidth = lineWidth || 1.5;
+        ctx.stroke();
+      }
+
+      function drawFitText(text, x, y, maxWidth, weight, baseSize, color, align) {
+        let size = baseSize;
+        ctx.textAlign = align || 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillStyle = color;
+        while (size > 9) {
+          ctx.font = weight + ' ' + size + 'px ' + FONT_FAMILY;
+          if (ctx.measureText(text).width <= maxWidth) {
+            break;
+          }
+          size -= 1;
+        }
+        ctx.fillText(text, x, y);
+      }
+
+      function drawButton(btn) {
+        uiButtons.push(btn);
+        const allowFocusHighlight = screenState !== 'PLAYING' || levelWon || hudFocusActive;
+        const isFocused = allowFocusHighlight && focusMode === 'keyboard' && focusedBtnId === btn.id;
+        const isHovered = hoverBtnId === btn.id && !btn.disabled;
+        const radius = btn.radius || 14;
+
+        ctx.save();
+        if (btn.disabled) {
+          ctx.globalAlpha = 0.46;
+        }
+
+        if (btn.primary) {
+          const grad = ctx.createLinearGradient(btn.x, btn.y, btn.x + btn.w, btn.y + btn.h);
+          grad.addColorStop(0, btn.accent || '#14f1d9');
+          grad.addColorStop(1, btn.accent2 || '#00c896');
+          if (isHovered || isFocused) {
+            ctx.shadowColor = btn.glow || 'rgba(20, 241, 217, 0.5)';
+            ctx.shadowBlur = 18;
+          }
+          fillRoundedRect(btn.x, btn.y, btn.w, btn.h, radius, grad);
+          ctx.shadowBlur = 0;
+          drawFitText(
+            btn.label,
+            btn.x + btn.w * 0.5,
+            btn.y + btn.h * 0.5,
+            btn.w - 18,
+            '700',
+            btn.fontSize || 17,
+            '#061318',
+            'center'
+          );
+        } else {
+          const bg = isHovered ? (btn.hoverBg || 'rgba(255, 255, 255, 0.16)') : (btn.bg || 'rgba(255, 255, 255, 0.09)');
+          fillRoundedRect(btn.x, btn.y, btn.w, btn.h, radius, bg);
+          strokeRoundedRect(
+            btn.x,
+            btn.y,
+            btn.w,
+            btn.h,
+            radius,
+            btn.borderColor || 'rgba(255, 255, 255, 0.22)',
+            1.5
+          );
+          drawFitText(
+            btn.label,
+            btn.x + btn.w * 0.5,
+            btn.y + btn.h * 0.5,
+            btn.w - 14,
+            '600',
+            btn.fontSize || 15,
+            btn.textColor || '#f1f5f9',
+            'center'
+          );
+        }
+
+        if (isFocused) {
+          strokeRoundedRect(
+            btn.x - 3,
+            btn.y - 3,
+            btn.w + 6,
+            btn.h + 6,
+            radius + 3,
+            '#ffffff',
+            2.5
+          );
+        }
+        ctx.restore();
+      }
+
+      function drawLockIcon(cx, cy, size, color) {
+        ctx.save();
+        ctx.strokeStyle = color;
+        ctx.fillStyle = color;
+        ctx.lineWidth = Math.max(1.5, size * 0.14);
+        const bw = size * 0.72;
+        const bh = size * 0.52;
+        fillRoundedRect(cx - bw * 0.5, cy - bh * 0.15, bw, bh, size * 0.12, color);
+        ctx.beginPath();
+        ctx.arc(cx, cy - bh * 0.18, bw * 0.3, Math.PI, 0, false);
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      function drawCheckBadge(cx, cy, size, color) {
+        ctx.save();
+        ctx.strokeStyle = color;
+        ctx.lineWidth = Math.max(2, size * 0.2);
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        ctx.beginPath();
+        ctx.moveTo(cx - size * 0.32, cy);
+        ctx.lineTo(cx - size * 0.06, cy + size * 0.28);
+        ctx.lineTo(cx + size * 0.36, cy - size * 0.26);
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      // =========================================================================
+      // 7. BACKGROUND & SCREEN RENDERERS
+      // =========================================================================
+      function renderBackground(chapter) {
+        const grad = ctx.createLinearGradient(0, 0, 0, viewH);
+        grad.addColorStop(0, chapter.bgTop);
+        grad.addColorStop(1, chapter.bgBottom);
+        ctx.fillStyle = grad;
+        ctx.fillRect(0, 0, viewW, viewH);
+
+        const rg = ctx.createRadialGradient(
+          viewW * 0.5,
+          viewH * 0.42,
+          10,
+          viewW * 0.5,
+          viewH * 0.42,
+          Math.max(viewW, viewH) * 0.65
+        );
+        rg.addColorStop(0, chapter.bgGlow);
+        rg.addColorStop(1, 'rgba(0,0,0,0)');
+        ctx.fillStyle = rg;
+        ctx.fillRect(0, 0, viewW, viewH);
+
+        for (let i = 0; i < bokeh.length; i++) {
+          const b = bokeh[i];
+          ctx.beginPath();
+          ctx.arc(b.x * viewW, b.y * viewH, b.r, 0, Math.PI * 2);
+          ctx.fillStyle = 'rgba(255, 255, 255, ' + b.alpha + ')';
+          ctx.fill();
+        }
+      }
+
+      function renderLoading() {
+        const ch = CHAPTERS[0];
+        renderBackground(ch);
+        const cx = viewW * 0.5;
+        const cy = viewH * 0.5;
+
+        drawFitText('VẼ MỘT NÉT', cx, cy - 34, viewW - 40, '800', 32, '#ffffff', 'center');
+        drawFitText('Đang tải dữ liệu trò chơi...', cx, cy + 8, viewW - 40, '500', 15, ch.textAccent, 'center');
+
+        ctx.save();
+        ctx.strokeStyle = ch.accent;
+        ctx.lineWidth = 4;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        const a = animTime * 5;
+        ctx.arc(cx, cy + 52, 16, a, a + Math.PI * 1.35);
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      function renderMenu() {
+        const ch = getChapterForLevel(unlockedLevel);
+        renderBackground(ch);
+
+        const cx = viewW * 0.5;
+        const cy = viewH * 0.5;
+        const panelW = Math.min(420, viewW - safeInsets.left - safeInsets.right - 32);
+        const compact = viewH < 500;
+
+        if (!compact) {
+          const emY = Math.max(safeInsets.top + 66, cy - 175);
+          ctx.save();
+          ctx.strokeStyle = ch.accent;
+          ctx.lineWidth = 6;
+          ctx.lineCap = 'round';
+          ctx.lineJoin = 'round';
+          ctx.shadowColor = ch.glow;
+          ctx.shadowBlur = 16;
+          ctx.beginPath();
+          ctx.moveTo(cx - 34, emY + 14);
+          ctx.lineTo(cx - 34, emY - 14);
+          ctx.lineTo(cx, emY - 14);
+          ctx.lineTo(cx, emY + 14);
+          ctx.lineTo(cx + 34, emY + 14);
+          ctx.lineTo(cx + 34, emY - 14);
+          ctx.stroke();
+          ctx.fillStyle = '#ffffff';
+          ctx.beginPath();
+          ctx.arc(cx + 34, emY - 14, 6 + Math.sin(animTime * 4) * 1.2, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.restore();
+        }
+
+        const titleY = compact ? Math.max(safeInsets.top + 46, cy - 115) : Math.max(safeInsets.top + 125, cy - 110);
+        drawFitText('VẼ MỘT NÉT', cx, titleY, panelW, '900', compact ? 30 : 38, '#ffffff', 'center');
+        drawFitText('Đi hết tất cả các ô bằng 1 nét duy nhất', cx, titleY + (compact ? 28 : 34), panelW, '500', compact ? 13 : 15, ch.textAccent, 'center');
+
+        const statsY = titleY + (compact ? 56 : 68);
+        const pillW = Math.min(panelW, 340);
+        fillRoundedRect(cx - pillW * 0.5, statsY - 18, pillW, 36, 18, 'rgba(255, 255, 255, 0.08)');
+        strokeRoundedRect(cx - pillW * 0.5, statsY - 18, pillW, 36, 18, 'rgba(255, 255, 255, 0.16)', 1);
+        const completedCount = levelBestScores.filter(function (s) { return s > 0; }).length;
+        drawFitText(
+          'Kỷ lục: ' + highScore + '   •   Đã qua: ' + completedCount + '/30',
+          cx,
+          statsY,
+          pillW - 24,
+          '600',
+          14,
+          '#e2e8f0',
+          'center'
+        );
+
+        const btnW = Math.min(panelW, 320);
+        const btnH = compact ? 44 : 52;
+        const btnGap = compact ? 10 : 14;
+        const startY = statsY + (compact ? 34 : 44);
+        const allBeaten = levelBestScores[TOTAL_LEVELS - 1] > 0;
+        const playLabel = allBeaten
+          ? 'Chơi lại từ Màn 1'
+          : (unlockedLevel > 1 ? 'Tiếp tục (Màn ' + unlockedLevel + ')' : 'Chơi ngay (Màn 1)');
+
+        drawButton({
+          id: 'menu_play',
+          x: cx - btnW * 0.5,
+          y: startY,
+          w: btnW,
+          h: btnH,
+          label: playLabel,
+          primary: true,
+          accent: ch.accent,
+          accent2: ch.accent2,
+          glow: ch.glow,
+          fontSize: compact ? 16 : 18,
+          action: function () {
+            playButtonSound();
+            startLevel(allBeaten ? 1 : unlockedLevel);
+          }
+        });
+
+        drawButton({
+          id: 'menu_levels',
+          x: cx - btnW * 0.5,
+          y: startY + btnH + btnGap,
+          w: btnW,
+          h: btnH,
+          label: 'Chọn màn (1–30)',
+          primary: false,
+          fontSize: compact ? 15 : 16,
+          action: function () {
+            playButtonSound();
+            goToLevelSelect();
+          }
+        });
+
+        drawButton({
+          id: 'menu_sound',
+          x: cx - btnW * 0.5,
+          y: startY + (btnH + btnGap) * 2,
+          w: btnW,
+          h: btnH,
+          label: 'Âm thanh: ' + (userSoundEnabled ? 'Bật' : 'Tắt'),
+          primary: false,
+          fontSize: compact ? 15 : 16,
+          action: function () {
+            toggleSound();
+          }
+        });
+
+        if (!compact) {
+          drawFitText(
+            'Vuốt / Nhấn hoặc dùng Phím mũi tên / WASD • Z: Hoàn tác • H: Gợi ý',
+            cx,
+            viewH - safeInsets.bottom - 22,
+            viewW - 32,
+            '500',
+            12,
+            'rgba(255, 255, 255, 0.55)',
+            'center'
+          );
+        }
+      }
+
+      function renderLevelSelect() {
+        const ch = getChapterForLevel(unlockedLevel);
+        renderBackground(ch);
+
+        const left = safeInsets.left + 14;
+        const right = safeInsets.right + 14;
+        const top = safeInsets.top + 12;
+        const bottom = safeInsets.bottom + 14;
+        const availW = Math.max(220, viewW - left - right);
+        const availH = Math.max(220, viewH - top - bottom);
+        const cx = left + availW * 0.5;
+
+        const headerH = Math.min(54, availH * 0.12);
+        const footerH = Math.min(52, availH * 0.12);
+        drawFitText('CHỌN MÀN CHƠI (1–30)', cx, top + headerH * 0.42, availW, '800', Math.min(24, headerH * 0.55), '#ffffff', 'center');
+        drawFitText('5 Chương • Tổng điểm: ' + getCurrentTotalScore(), cx, top + headerH * 0.85, availW, '500', 13, ch.textAccent, 'center');
+
+        const isLandscape = availW >= availH;
+        const cols = isLandscape ? 6 : 5;
+        const rows = isLandscape ? 5 : 6;
+        const gridW = Math.min(availW, isLandscape ? 680 : 480);
+        const gridH = Math.max(120, availH - headerH - footerH - 18);
+        const gap = Math.max(6, Math.min(12, Math.min(gridW, gridH) * 0.025));
+
+        const cellW = Math.floor((gridW - gap * (cols - 1)) / cols);
+        const cellH = Math.floor((gridH - gap * (rows - 1)) / rows);
+        const btnW = Math.min(cellW, Math.max(cellH * 1.25, 42));
+        const btnH = Math.min(cellH, Math.max(cellW * 0.95, 36));
+        const actualGridW = cols * btnW + (cols - 1) * gap;
+        const actualGridH = rows * btnH + (rows - 1) * gap;
+        const startX = cx - actualGridW * 0.5;
+        const startY = top + headerH + 10 + (gridH - actualGridH) * 0.5;
+
+        for (let i = 0; i < TOTAL_LEVELS; i++) {
+          const lvlId = i + 1;
+          const r = Math.floor(i / cols);
+          const c = i % cols;
+          const bx = startX + c * (btnW + gap);
+          const by = startY + r * (btnH + gap);
+          const lvlCh = getChapterForLevel(lvlId);
+          const isLocked = lvlId > unlockedLevel;
+          const isCleared = levelBestScores[i] > 0;
+          const isFrontier = lvlId === unlockedLevel && !isCleared;
+          const btnId = 'lvl_' + lvlId;
+          const isFocused = focusMode === 'keyboard' && focusedBtnId === btnId;
+          const isHovered = hoverBtnId === btnId;
+
+          uiButtons.push({
+            id: btnId,
+            x: bx,
+            y: by,
+            w: btnW,
+            h: btnH,
+            gridR: r,
+            gridC: c,
+            cols: cols,
+            rows: rows,
+            disabled: isLocked,
+            action: (function (id, locked) {
+              return function () {
+                if (locked) {
+                  playBlockedSound();
+                  showToast('Hoàn thành màn trước để mở khóa!', 1.6);
+                } else {
+                  playButtonSound();
+                  startLevel(id);
+                }
+              };
+            })(lvlId, isLocked)
+          });
+
+          ctx.save();
+          if (isLocked) {
+            fillRoundedRect(bx, by, btnW, btnH, 11, 'rgba(255, 255, 255, 0.04)');
+            strokeRoundedRect(bx, by, btnW, btnH, 11, 'rgba(255, 255, 255, 0.1)', 1);
+            drawFitText(String(lvlId), bx + btnW * 0.5, by + btnH * 0.36, btnW - 8, '700', Math.min(16, btnH * 0.34), 'rgba(255,255,255,0.35)', 'center');
+            drawLockIcon(bx + btnW * 0.5, by + btnH * 0.72, Math.min(14, btnH * 0.28), 'rgba(255,255,255,0.35)');
+          } else {
+            const bg = isFrontier
+              ? lvlCh.accent
+              : (isHovered ? 'rgba(255,255,255,0.18)' : 'rgba(255,255,255,0.09)');
+            if (isFrontier) {
+              ctx.shadowColor = lvlCh.glow;
+              ctx.shadowBlur = 12;
+            }
+            fillRoundedRect(bx, by, btnW, btnH, 11, bg);
+            ctx.shadowBlur = 0;
+            strokeRoundedRect(bx, by, btnW, btnH, 11, lvlCh.accent, isCleared || isFrontier ? 2 : 1.2);
+            drawFitText(
+              String(lvlId),
+              bx + btnW * 0.5,
+              by + btnH * (isCleared ? 0.42 : 0.5),
+              btnW - 8,
+              '800',
+              Math.min(18, btnH * 0.38),
+              isFrontier ? '#071318' : '#ffffff',
+              'center'
+            );
+            if (isCleared) {
+              drawCheckBadge(bx + btnW - Math.min(14, btnW * 0.22), by + Math.min(13, btnH * 0.24), Math.min(11, btnH * 0.24), lvlCh.accent);
+              drawFitText(
+                String(levelBestScores[i]),
+                bx + btnW * 0.5,
+                by + btnH * 0.76,
+                btnW - 6,
+                '600',
+                Math.min(11, btnH * 0.22),
+                lvlCh.textAccent,
+                'center'
+              );
+            }
+          }
+
+          if (isFocused) {
+            strokeRoundedRect(bx - 3, by - 3, btnW + 6, btnH + 6, 14, '#ffffff', 2.5);
+          }
+          ctx.restore();
+        }
+
+        const backW = Math.min(220, availW * 0.6);
+        const backH = Math.min(44, footerH - 4);
+        drawButton({
+          id: 'lvl_back',
+          x: cx - backW * 0.5,
+          y: top + availH - backH,
+          w: backW,
+          h: backH,
+          label: 'Về Menu (Esc)',
+          primary: false,
+          fontSize: 15,
+          action: function () {
+            playButtonSound();
+            goToMenu();
+          }
+        });
+      }
+
+      function getTileRect(r, c) {
+        return {
+          x: boardLayout.x + boardLayout.pad + c * (boardLayout.tileSize + boardLayout.gap),
+          y: boardLayout.y + boardLayout.pad + r * (boardLayout.tileSize + boardLayout.gap),
+          size: boardLayout.tileSize
+        };
+      }
+
+      function getTileCenter(r, c) {
+        const rect = getTileRect(r, c);
+        return {
+          x: rect.x + rect.size * 0.5,
+          y: rect.y + rect.size * 0.5
+        };
+      }
+
+      function renderBoard() {
+        const lvl = currentLevel;
+        const ch = lvl.chapter;
+        const ts = boardLayout.tileSize;
+        const tileRad = Math.max(6, ts * 0.2);
+
+        fillRoundedRect(boardLayout.x, boardLayout.y, boardLayout.w, boardLayout.h, tileRad + 6, ch.boardBg);
+        strokeRoundedRect(boardLayout.x, boardLayout.y, boardLayout.w, boardLayout.h, tileRad + 6, ch.boardBorder, 2);
+
+        const visitedSet = new Uint8Array(lvl.rows * lvl.cols);
+        for (let i = 0; i < playerPath.length; i++) {
+          visitedSet[playerPath[i].r * lvl.cols + playerPath[i].c] = 1;
+        }
+
+        for (let r = 0; r < lvl.rows; r++) {
+          for (let c = 0; c < lvl.cols; c++) {
+            const rect = getTileRect(r, c);
+            const isWalkable = lvl.grid[r][c] === 1;
+            const isStart = r === lvl.start.r && c === lvl.start.c;
+            const isVisited = visitedSet[r * lvl.cols + c] === 1;
+
+            let scale = 1;
+            const bKey = r + ',' + c;
+            if (tileBounces[bKey]) {
+              const b = tileBounces[bKey];
+              const p = b.age / b.maxAge;
+              scale = 1 + Math.sin(p * Math.PI) * 0.1;
+            }
+
+            const drawSize = rect.size * scale;
+            const dx = rect.x - (drawSize - rect.size) * 0.5;
+            const dy = rect.y - (drawSize - rect.size) * 0.5;
+
+            if (!isWalkable) {
+              fillRoundedRect(dx, dy, drawSize, drawSize, tileRad, ch.wallBg);
+              strokeRoundedRect(dx, dy, drawSize, drawSize, tileRad, ch.wallAccent, 1.2);
+              ctx.save();
+              ctx.strokeStyle = ch.wallAccent;
+              ctx.lineWidth = Math.max(1.5, drawSize * 0.055);
+              ctx.lineCap = 'round';
+              const m = drawSize * 0.3;
+              ctx.beginPath();
+              ctx.moveTo(dx + m, dy + m);
+              ctx.lineTo(dx + drawSize - m, dy + drawSize - m);
+              ctx.moveTo(dx + drawSize - m, dy + m);
+              ctx.lineTo(dx + m, dy + drawSize - m);
+              ctx.stroke();
+              ctx.restore();
+            } else {
+              fillRoundedRect(dx, dy, drawSize, drawSize, tileRad, isVisited ? ch.tileVisited : ch.tileBg);
+              strokeRoundedRect(
+                dx,
+                dy,
+                drawSize,
+                drawSize,
+                tileRad,
+                isVisited ? ch.accent : 'rgba(255, 255, 255, 0.12)',
+                isVisited ? 1.8 : 1
+              );
+
+              if (!isVisited) {
+                ctx.beginPath();
+                ctx.arc(dx + drawSize * 0.5, dy + drawSize * 0.5, Math.max(2.5, drawSize * 0.08), 0, Math.PI * 2);
+                ctx.fillStyle = 'rgba(255, 255, 255, 0.22)';
+                ctx.fill();
+              }
+
+              if (isStart) {
+                const scx = dx + drawSize * 0.5;
+                const scy = dy + drawSize * 0.5;
+                ctx.save();
+                ctx.strokeStyle = '#ffffff';
+                ctx.lineWidth = 2;
+                ctx.globalAlpha = 0.7;
+                ctx.beginPath();
+                ctx.arc(scx, scy, drawSize * 0.28, 0, Math.PI * 2);
+                ctx.stroke();
+                ctx.restore();
+              }
+            }
+          }
+        }
+
+        // Hint overlay (next 3-4 steps)
+        if (hintPath && hintPath.length > 1) {
+          ctx.save();
+          const pulse = 0.65 + 0.35 * Math.sin(hintPulseTime * 6);
+          ctx.strokeStyle = 'rgba(255, 255, 255, ' + (0.85 * pulse) + ')';
+          ctx.lineWidth = Math.max(4, ts * 0.16);
+          ctx.lineCap = 'round';
+          ctx.lineJoin = 'round';
+          ctx.setLineDash([Math.max(5, ts * 0.16), Math.max(5, ts * 0.14)]);
+          ctx.lineDashOffset = -hintPulseTime * 36;
+
+          ctx.beginPath();
+          for (let i = 0; i < hintPath.length; i++) {
+            const pt = getTileCenter(hintPath[i].r, hintPath[i].c);
+            if (i === 0) ctx.moveTo(pt.x, pt.y);
+            else ctx.lineTo(pt.x, pt.y);
+          }
+          ctx.stroke();
+          ctx.setLineDash([]);
+
+          for (let i = 1; i < hintPath.length; i++) {
+            const pt = getTileCenter(hintPath[i].r, hintPath[i].c);
+            ctx.beginPath();
+            ctx.arc(pt.x, pt.y, Math.max(6, ts * 0.16), 0, Math.PI * 2);
+            ctx.fillStyle = '#ffffff';
+            ctx.fill();
+            drawFitText(String(i), pt.x, pt.y + 0.5, ts * 0.3, '800', Math.max(10, ts * 0.19), '#061318', 'center');
+          }
+          ctx.restore();
+        }
+
+        // Glowing one-stroke path
+        if (playerPath.length >= 1) {
+          const lineW = Math.max(8, ts * 0.34);
+
+          if (playerPath.length >= 2) {
+            const buildStrokePath = function () {
+              ctx.beginPath();
+              for (let i = 0; i < playerPath.length; i++) {
+                const pt = getTileCenter(playerPath[i].r, playerPath[i].c);
+                if (i === 0) ctx.moveTo(pt.x, pt.y);
+                else ctx.lineTo(pt.x, pt.y);
+              }
+            };
+
+            ctx.save();
+            ctx.lineCap = 'round';
+            ctx.lineJoin = 'round';
+
+            buildStrokePath();
+            ctx.strokeStyle = ch.glow;
+            ctx.lineWidth = lineW * 1.9;
+            ctx.globalAlpha = 0.35;
+            ctx.stroke();
+
+            buildStrokePath();
+            ctx.strokeStyle = ch.accent2;
+            ctx.lineWidth = lineW * 1.25;
+            ctx.globalAlpha = 0.7;
+            ctx.stroke();
+
+            const startPt = getTileCenter(playerPath[0].r, playerPath[0].c);
+            const endPt = getTileCenter(playerPath[playerPath.length - 1].r, playerPath[playerPath.length - 1].c);
+            const pathGrad = ctx.createLinearGradient(startPt.x, startPt.y, endPt.x, endPt.y);
+            pathGrad.addColorStop(0, ch.accent2);
+            pathGrad.addColorStop(1, ch.accent);
+            buildStrokePath();
+            ctx.strokeStyle = pathGrad;
+            ctx.lineWidth = lineW * 0.86;
+            ctx.globalAlpha = 1;
+            ctx.stroke();
+
+            buildStrokePath();
+            ctx.strokeStyle = 'rgba(255, 255, 255, 0.35)';
+            ctx.lineWidth = lineW * 0.28;
+            ctx.stroke();
+            ctx.restore();
+          }
+
+          const sPt = getTileCenter(playerPath[0].r, playerPath[0].c);
+          ctx.save();
+          ctx.fillStyle = '#ffffff';
+          ctx.beginPath();
+          ctx.arc(sPt.x, sPt.y, Math.max(5, ts * 0.14), 0, Math.PI * 2);
+          ctx.fill();
+          ctx.restore();
+
+          const hPt = getTileCenter(playerPath[playerPath.length - 1].r, playerPath[playerPath.length - 1].c);
+          const headPulse = 1 + 0.14 * Math.sin(animTime * 6);
+          const headR = Math.max(8, ts * 0.24) * headPulse;
+          ctx.save();
+          ctx.shadowColor = ch.accent;
+          ctx.shadowBlur = 16;
+          ctx.fillStyle = '#ffffff';
+          ctx.beginPath();
+          ctx.arc(hPt.x, hPt.y, headR, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.strokeStyle = ch.accent;
+          ctx.lineWidth = Math.max(2.5, ts * 0.07);
+          ctx.stroke();
+          ctx.restore();
+        }
+
+        if (isDragging && !levelWon) {
+          ctx.save();
+          ctx.beginPath();
+          ctx.arc(lastDragPos.x, lastDragPos.y, Math.max(12, ts * 0.28), 0, Math.PI * 2);
+          ctx.fillStyle = 'rgba(255, 255, 255, 0.12)';
+          ctx.fill();
+          ctx.restore();
+        }
+
+        for (let i = 0; i < tileRipples.length; i++) {
+          const rp = tileRipples[i];
+          const p = rp.age / rp.maxAge;
+          const pt = getTileCenter(rp.r, rp.c);
+          const r = ts * (0.25 + p * 0.45);
+          ctx.save();
+          ctx.strokeStyle = rp.color;
+          ctx.globalAlpha = Math.max(0, 0.75 * (1 - p));
+          ctx.lineWidth = Math.max(2, 3.5 * (1 - p));
+          ctx.beginPath();
+          ctx.arc(pt.x, pt.y, r, 0, Math.PI * 2);
+          ctx.stroke();
+          ctx.restore();
+        }
+      }
+
+      function renderPlaying() {
+        const lvl = currentLevel;
+        const ch = lvl.chapter;
+        renderBackground(ch);
+        renderBoard();
+
+        const left = boardLayout.safeLeft;
+        const top = boardLayout.safeTop;
+        const availW = boardLayout.availW;
+        const availH = boardLayout.availH;
+
+        if (boardLayout.compactLandscape) {
+          const sideW = Math.max(115, boardLayout.x - left - 10);
+          const rightX = boardLayout.x + boardLayout.w + 10;
+          const rightW = Math.max(115, left + availW - rightX);
+
+          fillRoundedRect(left, top, sideW, Math.min(200, availH), 14, 'rgba(255,255,255,0.07)');
+          strokeRoundedRect(left, top, sideW, Math.min(200, availH), 14, 'rgba(255,255,255,0.14)', 1);
+          drawFitText('Màn ' + lvl.id + '/30', left + sideW * 0.5, top + 24, sideW - 14, '800', 18, '#ffffff', 'center');
+          drawFitText(ch.name, left + sideW * 0.5, top + 46, sideW - 14, '600', 11, ch.textAccent, 'center');
+          drawFitText('Ô: ' + playerPath.length + '/' + lvl.walkableCount, left + sideW * 0.5, top + 78, sideW - 14, '700', 15, ch.accent, 'center');
+          drawFitText('Điểm: ' + getCurrentTotalScore(), left + sideW * 0.5, top + 102, sideW - 14, '600', 13, '#e2e8f0', 'center');
+
+          drawButton({
+            id: 'hud_menu',
+            x: left + 8,
+            y: top + 124,
+            w: sideW - 16,
+            h: 32,
+            label: 'Menu',
+            fontSize: 13,
+            action: function () { playButtonSound(); goToMenu(); }
+          });
+          drawButton({
+            id: 'hud_sound',
+            x: left + 8,
+            y: top + 162,
+            w: sideW - 16,
+            h: 32,
+            label: userSoundEnabled ? 'Âm: Bật' : 'Âm: Tắt',
+            fontSize: 13,
+            action: function () { toggleSound(); }
+          });
+
+          const btnH = Math.min(46, Math.floor((availH - 36) / 4));
+          const bGap = 10;
+          const startBY = top + Math.max(0, (availH - (btnH * 4 + bGap * 3)) * 0.5);
+          drawButton({
+            id: 'hud_undo',
+            x: rightX,
+            y: startBY,
+            w: rightW,
+            h: btnH,
+            label: 'Hoàn tác (Z)',
+            disabled: playerPath.length <= 1 || levelWon,
+            fontSize: 13,
+            action: function () { undoStep(); }
+          });
+          drawButton({
+            id: 'hud_restart',
+            x: rightX,
+            y: startBY + btnH + bGap,
+            w: rightW,
+            h: btnH,
+            label: 'Chơi lại (R)',
+            fontSize: 13,
+            action: function () { restartLevel(); }
+          });
+          drawButton({
+            id: 'hud_hint',
+            x: rightX,
+            y: startBY + (btnH + bGap) * 2,
+            w: rightW,
+            h: btnH,
+            label: 'Gợi ý (H)',
+            disabled: levelWon,
+            fontSize: 13,
+            action: function () { triggerHint(); }
+          });
+          drawButton({
+            id: 'hud_levels',
+            x: rightX,
+            y: startBY + (btnH + bGap) * 3,
+            w: rightW,
+            h: btnH,
+            label: 'Chọn màn',
+            fontSize: 13,
+            action: function () { playButtonSound(); goToLevelSelect(); }
+          });
+        } else {
+          const barW = Math.min(availW, 680);
+          const barX = left + (availW - barW) * 0.5;
+          const hudH = Math.min(76, Math.max(58, availH * 0.12));
+
+          fillRoundedRect(barX, top, barW, hudH, 16, 'rgba(255, 255, 255, 0.08)');
+          strokeRoundedRect(barX, top, barW, hudH, 16, 'rgba(255, 255, 255, 0.16)', 1);
+
+          const infoW = Math.max(120, barW * 0.42);
+          drawFitText('Màn ' + lvl.id + '/30', barX + 14, top + hudH * 0.34, infoW - 14, '800', Math.min(20, hudH * 0.32), '#ffffff', 'left');
+          drawFitText(ch.name, barX + 14, top + hudH * 0.72, infoW - 14, '600', Math.min(13, hudH * 0.2), ch.textAccent, 'left');
+
+          const midX = barX + barW * 0.56;
+          drawFitText('Ô: ' + playerPath.length + '/' + lvl.walkableCount, midX, top + hudH * 0.34, barW * 0.25, '800', Math.min(17, hudH * 0.28), ch.accent, 'center');
+          drawFitText('Điểm: ' + getCurrentTotalScore(), midX, top + hudH * 0.72, barW * 0.28, '600', Math.min(13, hudH * 0.2), '#e2e8f0', 'center');
+
+          const topBtnH = Math.min(36, hudH - 18);
+          const topBtnY = top + (hudH - topBtnH) * 0.5;
+          const topBtnW = Math.min(68, Math.max(46, barW * 0.13));
+          drawButton({
+            id: 'hud_sound',
+            x: barX + barW - topBtnW * 2 - 16,
+            y: topBtnY,
+            w: topBtnW,
+            h: topBtnH,
+            label: userSoundEnabled ? 'Âm: Bật' : 'Âm: Tắt',
+            radius: 10,
+            fontSize: 12,
+            action: function () { toggleSound(); }
+          });
+          drawButton({
+            id: 'hud_menu',
+            x: barX + barW - topBtnW - 8,
+            y: topBtnY,
+            w: topBtnW,
+            h: topBtnH,
+            label: 'Menu',
+            radius: 10,
+            fontSize: 12,
+            action: function () { playButtonSound(); goToMenu(); }
+          });
+
+          const botH = Math.min(54, Math.max(44, availH * 0.1));
+          const botY = top + availH - botH;
+          const gap = Math.max(6, Math.min(12, barW * 0.02));
+          const btnW = (barW - gap * 3) / 4;
+          const narrow = barW < 420;
+
+          drawButton({
+            id: 'hud_undo',
+            x: barX,
+            y: botY,
+            w: btnW,
+            h: botH,
+            label: narrow ? 'Hoàn tác' : 'Hoàn tác (Z)',
+            disabled: playerPath.length <= 1 || levelWon,
+            fontSize: narrow ? 13 : 14,
+            action: function () { undoStep(); }
+          });
+          drawButton({
+            id: 'hud_restart',
+            x: barX + btnW + gap,
+            y: botY,
+            w: btnW,
+            h: botH,
+            label: narrow ? 'Chơi lại' : 'Chơi lại (R)',
+            fontSize: narrow ? 13 : 14,
+            action: function () { restartLevel(); }
+          });
+          drawButton({
+            id: 'hud_hint',
+            x: barX + (btnW + gap) * 2,
+            y: botY,
+            w: btnW,
+            h: botH,
+            label: narrow ? 'Gợi ý' : 'Gợi ý (H)',
+            disabled: levelWon,
+            fontSize: narrow ? 13 : 14,
+            action: function () { triggerHint(); }
+          });
+          drawButton({
+            id: 'hud_levels',
+            x: barX + (btnW + gap) * 3,
+            y: botY,
+            w: btnW,
+            h: botH,
+            label: 'Chọn màn',
+            fontSize: narrow ? 13 : 14,
+            action: function () { playButtonSound(); goToLevelSelect(); }
+          });
+        }
+
+        if (levelWon && currentLevel.id < TOTAL_LEVELS && winPopupTimer <= 0) {
+          renderWinModal();
+        }
+      }
+
+      function renderWinModal() {
+        const ch = currentLevel.chapter;
+        const alpha = Math.min(1, winModalAlpha);
+
+        ctx.save();
+        ctx.globalAlpha = alpha;
+        ctx.fillStyle = 'rgba(4, 10, 16, 0.72)';
+        ctx.fillRect(0, 0, viewW, viewH);
+
+        const cardW = Math.min(390, viewW - safeInsets.left - safeInsets.right - 32);
+        const cardH = Math.min(280, viewH - safeInsets.top - safeInsets.bottom - 32);
+        const cx = viewW * 0.5;
+        const cy = viewH * 0.5;
+        const x = cx - cardW * 0.5;
+        const y = cy - cardH * 0.5;
+
+        fillRoundedRect(x, y, cardW, cardH, 22, '#0d1b24');
+        strokeRoundedRect(x, y, cardW, cardH, 22, ch.accent, 2.5);
+
+        drawFitText(
+          'Hoàn thành màn ' + currentLevel.id + '!',
+          cx,
+          y + 42,
+          cardW - 30,
+          '800',
+          24,
+          '#ffffff',
+          'center'
+        );
+
+        drawFitText(
+          '+' + lastWinScore + ' điểm',
+          cx,
+          y + 80,
+          cardW - 30,
+          '800',
+          22,
+          ch.accent,
+          'center'
+        );
+
+        const subText = isNewRecordWin
+          ? 'Kỷ lục mới: ' + highScore + ' điểm!'
+          : 'Tổng điểm: ' + getCurrentTotalScore() + '  •  Kỷ lục: ' + highScore;
+        drawFitText(subText, cx, y + 110, cardW - 30, '600', 14, isNewRecordWin ? '#fde047' : '#cbd5e1', 'center');
+
+        uiButtons = [];
+
+        const btnW = cardW - 44;
+        const btnH = 46;
+        drawButton({
+          id: 'win_next',
+          x: cx - btnW * 0.5,
+          y: y + 136,
+          w: btnW,
+          h: btnH,
+          label: 'Màn tiếp theo',
+          primary: true,
+          accent: ch.accent,
+          accent2: ch.accent2,
+          glow: ch.glow,
+          fontSize: 17,
+          action: function () {
+            playButtonSound();
+            startLevel(currentLevel.id + 1);
+          }
+        });
+
+        const halfW = (btnW - 10) * 0.5;
+        drawButton({
+          id: 'win_replay',
+          x: cx - btnW * 0.5,
+          y: y + 194,
+          w: halfW,
+          h: 42,
+          label: 'Chơi lại',
+          fontSize: 15,
+          action: function () {
+            playButtonSound();
+            restartLevel();
+          }
+        });
+
+        drawButton({
+          id: 'win_menu',
+          x: cx - btnW * 0.5 + halfW + 10,
+          y: y + 194,
+          w: halfW,
+          h: 42,
+          label: 'Về Menu',
+          fontSize: 15,
+          action: function () {
+            playButtonSound();
+            goToMenu();
+          }
+        });
+
+        ctx.restore();
+      }
+
+      function renderEnding() {
+        const ch = CHAPTERS[4];
+        renderBackground(ch);
+
+        const cx = viewW * 0.5;
+        const cy = viewH * 0.5;
+
+        ctx.save();
+        ctx.translate(cx, cy);
+        ctx.rotate(animTime * 0.15);
+        const rayLen = Math.max(viewW, viewH) * 0.7;
+        for (let i = 0; i < 12; i++) {
+          ctx.rotate(Math.PI / 6);
+          ctx.beginPath();
+          ctx.moveTo(0, 0);
+          ctx.lineTo(-rayLen * 0.08, -rayLen);
+          ctx.lineTo(rayLen * 0.08, -rayLen);
+          ctx.closePath();
+          ctx.fillStyle = 'rgba(253, 224, 71, 0.035)';
+          ctx.fill();
+        }
+        ctx.restore();
+
+        const cardW = Math.min(460, viewW - safeInsets.left - safeInsets.right - 28);
+        const cardH = Math.min(410, viewH - safeInsets.top - safeInsets.bottom - 28);
+        const x = cx - cardW * 0.5;
+        const y = cy - cardH * 0.5;
+
+        fillRoundedRect(x, y, cardW, cardH, 24, 'rgba(18, 13, 5, 0.92)');
+        strokeRoundedRect(x, y, cardW, cardH, 24, ch.accent, 3);
+
+        ctx.save();
+        ctx.shadowColor = ch.glow;
+        ctx.shadowBlur = 24;
+        drawFitText(
+          'KẾT THÚC',
+          cx,
+          y + cardH * 0.21,
+          cardW - 36,
+          '900',
+          Math.min(48, cardW * 0.13),
+          '#fde047',
+          'center'
+        );
+        ctx.restore();
+
+        drawFitText(
+          'Chúc mừng bạn đã hoàn thành trọn vẹn 30 màn chơi!',
+          cx,
+          y + cardH * 0.36,
+          cardW - 40,
+          '600',
+          16,
+          '#ffffff',
+          'center'
+        );
+
+        const boxW = cardW - 48;
+        const boxH = 82;
+        const boxY = y + cardH * 0.44;
+        fillRoundedRect(cx - boxW * 0.5, boxY, boxW, boxH, 14, 'rgba(255, 255, 255, 0.07)');
+        strokeRoundedRect(cx - boxW * 0.5, boxY, boxW, boxH, 14, 'rgba(253, 224, 71, 0.3)', 1.2);
+        drawFitText(
+          'Tổng điểm: ' + getCurrentTotalScore(),
+          cx,
+          boxY + 28,
+          boxW - 24,
+          '700',
+          19,
+          '#fef08a',
+          'center'
+        );
+        drawFitText(
+          'Kỷ lục cao nhất: ' + highScore,
+          cx,
+          boxY + 57,
+          boxW - 24,
+          '700',
+          17,
+          '#fde047',
+          'center'
+        );
+
+        const btnW = cardW - 56;
+        const btnH = 48;
+        const btnStartY = y + cardH * 0.70;
+        drawButton({
+          id: 'end_restart',
+          x: cx - btnW * 0.5,
+          y: btnStartY,
+          w: btnW,
+          h: btnH,
+          label: 'Chơi lại từ đầu',
+          primary: true,
+          accent: ch.accent,
+          accent2: ch.accent2,
+          glow: ch.glow,
+          fontSize: 17,
+          action: function () {
+            playButtonSound();
+            // Chỉ reset về Màn 1 để chơi lại, TUYỆT ĐỐI KHÔNG xóa highScore
+            startLevel(1);
+          }
+        });
+
+        drawButton({
+          id: 'end_menu',
+          x: cx - btnW * 0.5,
+          y: btnStartY + btnH + 12,
+          w: btnW,
+          h: 44,
+          label: 'Về Menu',
+          primary: false,
+          fontSize: 16,
+          action: function () {
+            playButtonSound();
+            goToMenu();
+          }
+        });
+      }
+
+      function renderConfetti() {
+        for (let i = 0; i < confetti.length; i++) {
+          const p = confetti[i];
+          const alpha = Math.max(0, 1 - p.life / p.maxLife);
+          ctx.save();
+          ctx.translate(p.x, p.y);
+          ctx.rotate(p.rot);
+          ctx.globalAlpha = alpha;
+          ctx.fillStyle = p.color;
+          ctx.fillRect(-p.w * 0.5, -p.h * 0.5, p.w, p.h);
+          ctx.restore();
+        }
+      }
+
+      function renderToast() {
+        if (toast.timer <= 0 || !toast.text) return;
+        const alpha = Math.min(1, toast.timer * 2.5, (toast.maxTimer - toast.timer) * 6 + 0.2);
+        ctx.save();
+        ctx.globalAlpha = Math.max(0, Math.min(1, alpha));
+        const w = Math.min(340, viewW - 40);
+        const h = 38;
+        const x = (viewW - w) * 0.5;
+        const y = safeInsets.top + 18;
+        fillRoundedRect(x, y, w, h, 19, 'rgba(10, 18, 28, 0.92)');
+        strokeRoundedRect(x, y, w, h, 19, 'rgba(255, 255, 255, 0.25)', 1.2);
+        drawFitText(toast.text, viewW * 0.5, y + h * 0.5, w - 24, '600', 14, '#ffffff', 'center');
+        ctx.restore();
+      }
+
+      function render() {
+        ctx.save();
+        ctx.scale(dpr, dpr);
+        uiButtons = [];
+
+        if (screenState === 'LOADING') {
+          renderLoading();
+        } else if (screenState === 'MENU') {
+          renderMenu();
+        } else if (screenState === 'LEVEL_SELECT') {
+          renderLevelSelect();
+        } else if (screenState === 'PLAYING') {
+          renderPlaying();
+        } else if (screenState === 'ENDING') {
+          renderEnding();
+        }
+
+        renderConfetti();
+        renderToast();
+        ctx.restore();
+      }
+
+      // =========================================================================
+      // 8. INPUT HANDLING (POINTER SUB-STEP SAMPLING + FULL KEYBOARD)
+      // =========================================================================
+      function getCanvasPoint(e) {
+        const rect = canvas.getBoundingClientRect();
+        return {
+          x: e.clientX - rect.left,
+          y: e.clientY - rect.top
+        };
+      }
+
+      function findButtonAt(x, y) {
+        for (let i = uiButtons.length - 1; i >= 0; i--) {
+          const b = uiButtons[i];
+          if (x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h) {
+            return b;
+          }
+        }
+        return null;
+      }
+
+      function screenToBoardCell(x, y) {
+        if (!currentLevel) return null;
+        const relX = x - (boardLayout.x + boardLayout.pad);
+        const relY = y - (boardLayout.y + boardLayout.pad);
+        const stride = boardLayout.tileSize + boardLayout.gap;
+        if (relX < -boardLayout.gap * 0.3 || relY < -boardLayout.gap * 0.3) {
+          return null;
+        }
+        const c = Math.floor((relX + boardLayout.gap * 0.3) / stride);
+        const r = Math.floor((relY + boardLayout.gap * 0.3) / stride);
+        if (r < 0 || r >= currentLevel.rows || c < 0 || c >= currentLevel.cols) {
+          return null;
+        }
+        const rect = getTileRect(r, c);
+        const tol = boardLayout.gap * 0.45;
+        if (x >= rect.x - tol && x <= rect.x + rect.size + tol && y >= rect.y - tol && y <= rect.y + rect.size + tol) {
+          return { r: r, c: c };
+        }
+        return null;
+      }
+
+      function isInsideInnerTile(x, y, r, c, ratio) {
+        const rect = getTileRect(r, c);
+        const margin = rect.size * (1 - ratio) * 0.5;
+        return (
+          x >= rect.x + margin &&
+          x <= rect.x + rect.size - margin &&
+          y >= rect.y + margin &&
+          y <= rect.y + rect.size - margin
+        );
+      }
+
+      function processDragPoint(sx, sy) {
+        if (!currentLevel || levelWon) return;
+        const cell = screenToBoardCell(sx, sy);
+        if (!cell) return;
+
+        const head = playerPath[playerPath.length - 1];
+        if (cell.r === head.r && cell.c === head.c) {
+          return;
+        }
+
+        const dr = Math.abs(cell.r - head.r);
+        const dc = Math.abs(cell.c - head.c);
+        const md = dr + dc;
+
+        if (md === 1) {
+          if (playerPath.length >= 2) {
+            const prev = playerPath[playerPath.length - 2];
+            if (cell.r === prev.r && cell.c === prev.c) {
+              if (isInsideInnerTile(sx, sy, cell.r, cell.c, 0.84)) {
+                undoStep();
+              }
+              return;
+            }
+          }
+          advanceToCell(cell.r, cell.c);
+        } else if (md === 2 && dr === 1 && dc === 1) {
+          if (isUnvisitedWalkable(cell.r, cell.c)) {
+            const b1 = { r: head.r, c: cell.c };
+            const b2 = { r: cell.r, c: head.c };
+            const v1 = isUnvisitedWalkable(b1.r, b1.c);
+            const v2 = isUnvisitedWalkable(b2.r, b2.c);
+            if (v1 && !v2) {
+              advanceToCell(b1.r, b1.c);
+              advanceToCell(cell.r, cell.c);
+            } else if (v2 && !v1) {
+              advanceToCell(b2.r, b2.c);
+              advanceToCell(cell.r, cell.c);
+            }
+          } else if (playerPath.length >= 3) {
+            const prev2 = playerPath[playerPath.length - 3];
+            if (cell.r === prev2.r && cell.c === prev2.c && isInsideInnerTile(sx, sy, cell.r, cell.c, 0.84)) {
+              undoStep();
+              undoStep();
+            }
+          }
+        }
+      }
+
+      function handlePointerDown(e) {
+        if (isPaused || screenState === 'LOADING') return;
+        unlockAudio();
+        focusMode = 'pointer';
+        hudFocusActive = false;
+
+        if (activePointerId !== null && e.pointerId !== activePointerId) {
+          return;
+        }
+
+        const pt = getCanvasPoint(e);
+        const btn = findButtonAt(pt.x, pt.y);
+        if (btn) {
+          if (typeof btn.action === 'function') {
+            btn.action();
+          }
+          return;
+        }
+
+        if (screenState === 'PLAYING' && !levelWon) {
+          const cell = screenToBoardCell(pt.x, pt.y);
+          if (!cell) return;
+
+          activePointerId = e.pointerId;
+          try {
+            canvas.setPointerCapture(e.pointerId);
+          } catch (err) {
+            // Safe ignore
+          }
+          lastDragPos = { x: pt.x, y: pt.y };
+
+          const head = playerPath[playerPath.length - 1];
+          const visitedIdx = isCellVisited(cell.r, cell.c);
+
+          if (cell.r === head.r && cell.c === head.c) {
+            isDragging = true;
+          } else if (visitedIdx !== -1 && visitedIdx < playerPath.length - 1) {
+            cutToPathIndex(visitedIdx);
+            isDragging = true;
+          } else if (Math.abs(cell.r - head.r) + Math.abs(cell.c - head.c) === 1) {
+            if (advanceToCell(cell.r, cell.c)) {
+              isDragging = !levelWon;
+            } else if (currentLevel.grid[cell.r][cell.c] === 0) {
+              playBlockedSound();
+            }
+          }
+        }
+      }
+
+      function handlePointerMove(e) {
+        if (isPaused || screenState === 'LOADING') return;
+        const pt = getCanvasPoint(e);
+
+        if (!isDragging || e.pointerId !== activePointerId) {
+          const btn = findButtonAt(pt.x, pt.y);
+          hoverBtnId = btn ? btn.id : null;
+          canvas.style.cursor = btn && !btn.disabled ? 'pointer' : 'default';
+          return;
+        }
+
+        if (screenState !== 'PLAYING' || levelWon) {
+          isDragging = false;
+          activePointerId = null;
+          return;
+        }
+
+        const dx = pt.x - lastDragPos.x;
+        const dy = pt.y - lastDragPos.y;
+        const dist = Math.hypot(dx, dy);
+        const stepLen = Math.max(3, boardLayout.tileSize * 0.16);
+        const steps = Math.max(1, Math.ceil(dist / stepLen));
+
+        for (let i = 1; i <= steps; i++) {
+          if (levelWon) break;
+          const t = i / steps;
+          processDragPoint(lastDragPos.x + dx * t, lastDragPos.y + dy * t);
+        }
+
+        lastDragPos = { x: pt.x, y: pt.y };
+      }
+
+      function handlePointerUp(e) {
+        if (e.pointerId === activePointerId) {
+          activePointerId = null;
+          isDragging = false;
+          try {
+            if (canvas.hasPointerCapture && canvas.hasPointerCapture(e.pointerId)) {
+              canvas.releasePointerCapture(e.pointerId);
+            }
+          } catch (err) {
+            // Safe ignore
+          }
+        }
+      }
+
+      function moveLinearFocus(dir) {
+        if (uiButtons.length === 0) return;
+        let idx = -1;
+        for (let i = 0; i < uiButtons.length; i++) {
+          if (uiButtons[i].id === focusedBtnId) {
+            idx = i;
+            break;
+          }
+        }
+        if (idx === -1) {
+          focusedBtnId = uiButtons[dir >= 0 ? 0 : uiButtons.length - 1].id;
+        } else {
+          const next = (idx + dir + uiButtons.length) % uiButtons.length;
+          focusedBtnId = uiButtons[next].id;
+        }
+      }
+
+      function moveLevelGridFocus(dr, dc) {
+        if (uiButtons.length === 0) return;
+        const backBtn = uiButtons.find(function (b) { return b.id === 'lvl_back'; });
+        const levelBtns = uiButtons.filter(function (b) { return b.id.indexOf('lvl_') === 0 && b.id !== 'lvl_back'; });
+        if (levelBtns.length === 0) return;
+
+        const cols = levelBtns[0].cols;
+        const rows = levelBtns[0].rows;
+
+        if (focusedBtnId === 'lvl_back') {
+          if (dr < 0) {
+            const targetIdx = Math.min(levelBtns.length - 1, (rows - 1) * cols + Math.floor(cols / 2));
+            focusedBtnId = levelBtns[targetIdx].id;
+          } else if (dr > 0) {
+            focusedBtnId = levelBtns[0].id;
+          }
+          return;
+        }
+
+        const cur = levelBtns.findIndex(function (b) { return b.id === focusedBtnId; });
+        if (cur === -1) {
+          focusedBtnId = levelBtns[0].id;
+          return;
+        }
+
+        const r = Math.floor(cur / cols);
+        let c = cur % cols;
+
+        if (dc !== 0) {
+          c = (c + dc + cols) % cols;
+          const idx = r * cols + c;
+          if (idx < levelBtns.length) {
+            focusedBtnId = levelBtns[idx].id;
+          }
+          return;
+        }
+
+        if (dr !== 0) {
+          const nr = r + dr;
+          if (nr < 0) {
+            if (backBtn) focusedBtnId = backBtn.id;
+            else focusedBtnId = levelBtns[Math.min(levelBtns.length - 1, (rows - 1) * cols + c)].id;
+          } else if (nr >= rows) {
+            if (backBtn) focusedBtnId = backBtn.id;
+            else focusedBtnId = levelBtns[c].id;
+          } else {
+            const idx = Math.min(levelBtns.length - 1, nr * cols + c);
+            focusedBtnId = levelBtns[idx].id;
+          }
+        }
+      }
+
+      function activateFocusedButton() {
+        if (!focusedBtnId) return false;
+        const btn = uiButtons.find(function (b) { return b.id === focusedBtnId; });
+        if (btn && typeof btn.action === 'function') {
+          btn.action();
+          return true;
+        }
+        return false;
+      }
+
+      function tryKeyboardGridMove(dr, dc) {
+        if (!currentLevel || levelWon) return;
+        hudFocusActive = false;
+        const head = playerPath[playerPath.length - 1];
+        const nr = head.r + dr;
+        const nc = head.c + dc;
+
+        if (nr < 0 || nr >= currentLevel.rows || nc < 0 || nc >= currentLevel.cols) {
+          playBlockedSound();
+          return;
+        }
+
+        if (playerPath.length >= 2) {
+          const prev = playerPath[playerPath.length - 2];
+          if (nr === prev.r && nc === prev.c) {
+            undoStep();
+            return;
+          }
+        }
+
+        if (!advanceToCell(nr, nc)) {
+          playBlockedSound();
+        }
+      }
+
+      function handleKeyDown(e) {
+        if (isPaused || screenState === 'LOADING') return;
+        unlockAudio();
+
+        const key = e.key;
+        const lower = key ? key.toLowerCase() : '';
+
+        if (
+          key === 'ArrowUp' || key === 'ArrowDown' ||
+          key === 'ArrowLeft' || key === 'ArrowRight' ||
+          key === ' ' || key === 'Tab' || key === 'Backspace'
+        ) {
+          e.preventDefault();
+        }
+
+        focusMode = 'keyboard';
+
+        if (lower === 'm') {
+          toggleSound();
+          return;
+        }
+
+        if (screenState === 'MENU') {
+          if (key === 'ArrowUp' || key === 'ArrowLeft') {
+            moveLinearFocus(-1);
+          } else if (key === 'ArrowDown' || key === 'ArrowRight') {
+            moveLinearFocus(1);
+          } else if (key === 'Tab') {
+            moveLinearFocus(e.shiftKey ? -1 : 1);
+          } else if (key === 'Enter' || key === ' ') {
+            if (!activateFocusedButton() && uiButtons.length > 0) {
+              focusedBtnId = uiButtons[0].id;
+              activateFocusedButton();
+            }
+          }
+          return;
+        }
+
+        if (screenState === 'LEVEL_SELECT') {
+          if (key === 'ArrowLeft') moveLevelGridFocus(0, -1);
+          else if (key === 'ArrowRight') moveLevelGridFocus(0, 1);
+          else if (key === 'ArrowUp') moveLevelGridFocus(-1, 0);
+          else if (key === 'ArrowDown') moveLevelGridFocus(1, 0);
+          else if (key === 'Tab') moveLinearFocus(e.shiftKey ? -1 : 1);
+          else if (key === 'Enter' || key === ' ') activateFocusedButton();
+          else if (key === 'Escape') {
+            playButtonSound();
+            goToMenu();
+          }
+          return;
+        }
+
+        if (screenState === 'ENDING') {
+          if (key === 'ArrowUp' || key === 'ArrowLeft') {
+            moveLinearFocus(-1);
+          } else if (key === 'ArrowDown' || key === 'ArrowRight') {
+            moveLinearFocus(1);
+          } else if (key === 'Tab') {
+            moveLinearFocus(e.shiftKey ? -1 : 1);
+          } else if (key === 'Enter' || key === ' ') {
+            if (!activateFocusedButton() && uiButtons.length > 0) {
+              focusedBtnId = uiButtons[0].id;
+              activateFocusedButton();
+            }
+          } else if (key === 'Escape') {
+            playButtonSound();
+            goToMenu();
+          }
+          return;
+        }
+
+        if (screenState === 'PLAYING') {
+          if (levelWon && currentLevel.id < TOTAL_LEVELS && winPopupTimer <= 0) {
+            if (key === 'ArrowUp' || key === 'ArrowLeft') moveLinearFocus(-1);
+            else if (key === 'ArrowDown' || key === 'ArrowRight') moveLinearFocus(1);
+            else if (key === 'Tab') moveLinearFocus(e.shiftKey ? -1 : 1);
+            else if (key === 'Enter' || key === ' ') {
+              if (!activateFocusedButton()) {
+                playButtonSound();
+                startLevel(currentLevel.id + 1);
+              }
+            } else if (key === 'Escape') {
+              playButtonSound();
+              goToMenu();
+            }
+            return;
+          }
+
+          if (key === 'Escape') {
+            playButtonSound();
+            goToMenu();
+            return;
+          }
+
+          if (key === 'Tab') {
+            hudFocusActive = true;
+            moveLinearFocus(e.shiftKey ? -1 : 1);
+            return;
+          }
+
+          if ((key === 'Enter' || key === ' ') && hudFocusActive) {
+            activateFocusedButton();
+            return;
+          }
+
+          if (lower === 'r') {
+            restartLevel();
+            return;
+          }
+          if (lower === 'h') {
+            triggerHint();
+            return;
+          }
+          if (lower === 'z' || key === 'Backspace') {
+            undoStep();
+            return;
+          }
+
+          if (key === 'ArrowUp' || lower === 'w') tryKeyboardGridMove(-1, 0);
+          else if (key === 'ArrowDown' || lower === 's') tryKeyboardGridMove(1, 0);
+          else if (key === 'ArrowLeft' || lower === 'a') tryKeyboardGridMove(0, -1);
+          else if (key === 'ArrowRight' || lower === 'd') tryKeyboardGridMove(0, 1);
+        }
+      }
+
+      // =========================================================================
+      // 9. SINGLE REQUESTANIMATIONFRAME LOOP, PAUSE/RESUME & BOOTSTRAP
+      // =========================================================================
+      let rafId = 0;
+      let lastTime = 0;
+
+      function update(dt) {
+        animTime += dt;
+        hintPulseTime += dt;
+
+        if (!isDataLoaded && loadRetryTimer > 0) {
+          loadRetryTimer -= dt;
+          if (loadRetryTimer <= 0) {
+            loadRetryTimer = 0;
+            attemptYtLoadData();
+          }
+        }
+
+        if (screenState === 'LOADING' && firstFrameSent && isDataLoaded) {
+          goToMenu();
+        }
+
+        for (let i = 0; i < bokeh.length; i++) {
+          const b = bokeh[i];
+          b.x += b.vx * dt;
+          b.y += b.vy * dt;
+          if (b.y < -0.1) b.y = 1.1;
+          if (b.x < -0.1) b.x = 1.1;
+          if (b.x > 1.1) b.x = -0.1;
+        }
+
+        if (screenState === 'PLAYING') {
+          if (!levelWon) {
+            levelElapsed += dt;
+          } else {
+            if (winPopupTimer > 0) {
+              winPopupTimer -= dt;
+              if (winPopupTimer <= 0) {
+                winPopupTimer = 0;
+                if (currentLevel.id === TOTAL_LEVELS) {
+                  screenState = 'ENDING';
+                  focusedBtnId = 'end_restart';
+                  endingFireworkTimer = 0.2;
+                } else {
+                  winModalAlpha = 0;
+                  focusedBtnId = 'win_next';
+                }
+              }
+            } else if (currentLevel.id < TOTAL_LEVELS && winModalAlpha < 1) {
+              winModalAlpha = Math.min(1, winModalAlpha + dt * 4);
+            }
+          }
+        }
+
+        if (screenState === 'ENDING') {
+          endingFireworkTimer -= dt;
+          if (endingFireworkTimer <= 0) {
+            endingFireworkTimer = 1.25;
+            const fx = viewW * (0.2 + Math.random() * 0.6);
+            const fy = viewH * (0.18 + Math.random() * 0.45);
+            spawnConfettiBurst(fx, fy, 42, ['#fde047', '#f472b6', '#14f1d9', '#c084fc', '#ffffff']);
+          }
+        }
+
+        for (let i = tileRipples.length - 1; i >= 0; i--) {
+          tileRipples[i].age += dt;
+          if (tileRipples[i].age >= tileRipples[i].maxAge) {
+            tileRipples.splice(i, 1);
+          }
+        }
+
+        const bounceKeys = Object.keys(tileBounces);
+        for (let i = 0; i < bounceKeys.length; i++) {
+          const k = bounceKeys[i];
+          tileBounces[k].age += dt;
+          if (tileBounces[k].age >= tileBounces[k].maxAge) {
+            delete tileBounces[k];
+          }
+        }
+
+        for (let i = confetti.length - 1; i >= 0; i--) {
+          const p = confetti[i];
+          p.life += dt;
+          if (p.life >= p.maxLife) {
+            confetti.splice(i, 1);
+            continue;
+          }
+          p.vy += 420 * dt;
+          p.vx *= Math.pow(0.45, dt);
+          p.x += p.vx * dt;
+          p.y += p.vy * dt;
+          p.rot += p.vRot * dt;
+        }
+
+        if (toast.timer > 0) {
+          toast.timer = Math.max(0, toast.timer - dt);
+        }
+      }
+
+      function loop(now) {
+        if (isPaused) {
+          rafId = 0;
+          return;
+        }
+        const dt = Math.min(0.05, Math.max(0, (now - lastTime) / 1000));
+        lastTime = now;
+
+        update(dt);
+        render();
+
+        if (!firstFrameSent) {
+          firstFrameSent = true;
+          if (IN_YT && ytgame.game && typeof ytgame.game.firstFrameReady === 'function') {
+            try {
+              ytgame.game.firstFrameReady();
+            } catch (err) {
+              // Safe ignore
+            }
+          }
+        }
+
+        if (firstFrameSent && isDataLoaded && screenState === 'MENU' && !gameReadySent) {
+          gameReadySent = true;
+          if (IN_YT && ytgame.game && typeof ytgame.game.gameReady === 'function') {
+            try {
+              ytgame.game.gameReady();
+            } catch (err) {
+              // Safe ignore
+            }
+          }
+        }
+
+        rafId = window.requestAnimationFrame(loop);
+      }
+
+      function pauseGame() {
+        if (isPaused) {
+          return;
+        }
+        isPaused = true;
+        if (rafId) {
+          window.cancelAnimationFrame(rafId);
+          rafId = 0;
+        }
+        activePointerId = null;
+        isDragging = false;
+        syncAudioState();
+      }
+
+      function resumeGame() {
+        if (!isPaused) {
+          return;
+        }
+        isPaused = false;
+        lastTime = performance.now();
+        syncAudioState();
+        if (!rafId) {
+          rafId = window.requestAnimationFrame(loop);
+        }
+      }
+
+      function init() {
+        initLevels();
+        initBokeh();
+        resizeCanvas();
+
+        window.addEventListener('resize', resizeCanvas);
+        if (window.visualViewport && typeof window.visualViewport.addEventListener === 'function') {
+          window.visualViewport.addEventListener('resize', resizeCanvas);
+        }
+
+        canvas.addEventListener('pointerdown', handlePointerDown);
+        canvas.addEventListener('pointermove', handlePointerMove);
+        canvas.addEventListener('pointerup', handlePointerUp);
+        canvas.addEventListener('pointercancel', handlePointerUp);
+        canvas.addEventListener('lostpointercapture', handlePointerUp);
+        canvas.addEventListener('contextmenu', function (e) {
+          e.preventDefault();
+        });
+        window.addEventListener('keydown', handleKeyDown);
+
+        if (IN_YT && ytgame.system) {
+          try {
+            if (typeof ytgame.system.isAudioEnabled === 'function') {
+              const initialAudio = ytgame.system.isAudioEnabled();
+              if (typeof initialAudio === 'boolean') {
+                ytAudioEnabled = initialAudio;
+              }
+            }
+            if (typeof ytgame.system.onAudioEnabledChange === 'function') {
+              ytgame.system.onAudioEnabledChange(function (enabled) {
+                ytAudioEnabled = Boolean(enabled);
+                syncAudioState();
+              });
+            }
+            if (typeof ytgame.system.onPause === 'function') {
+              ytgame.system.onPause(function () {
+                pauseGame();
+              });
+            }
+            if (typeof ytgame.system.onResume === 'function') {
+              ytgame.system.onResume(function () {
+                resumeGame();
+              });
+            }
+          } catch (err) {
+            // Safe ignore
+          }
+        }
+
+        startLoadData();
+
+        lastTime = performance.now();
+        rafId = window.requestAnimationFrame(loop);
+      }
+
+      init();
+    })();
+  </script>
+</body>
+</html>
